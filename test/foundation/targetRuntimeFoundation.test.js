@@ -1348,6 +1348,64 @@ test("Hundo Daily room-created notifications reach active nonmembers and dedupli
   } finally { runtime.close(); }
 });
 
+test("Hundo Daily winner retries retain the first inbox timestamps after refinalization and reject changed content", async t => {
+  const database = createDatabase(t);
+  let now = NOW_MS;
+  const firstGameAt = now + 60 * 60_000;
+  const actor = { id: uuid(8161), name: "Winner" };
+  database.prepare(`INSERT INTO users
+    (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+    VALUES (?, 'winner@example.test','winner@example.test','Winner','winner','active',1,1,1)`).run(actor.id);
+  const slate = { date: "2026-07-22", firstGameAt,
+    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" }] };
+  const options = () => runtimeOptions(database, {
+    securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
+    dailyFeed: { getSchedule: async () => slate, getSlate: async () => slate,
+      getScores: async () => ({ final: true, pointsByPlayerId: {} }) },
+  });
+  let runtime = createTargetRuntime(options());
+  let dailyDb;
+  try {
+  const { room } = await runtime.daily.create({ actor, input: { name: "Final result", capacity: 1, slateDate: slate.date,
+    auctionStartsAt: new Date(firstGameAt - 30 * 60_000).toISOString() } });
+  now = firstGameAt + 31 * 60_000;
+  await runtime.daily.runMaintenance();
+  const win = database.prepare("SELECT * FROM notifications WHERE event_type='daily_room_won'").get();
+  assert.ok(win);
+  database.prepare("UPDATE notifications SET read_at_ms=?,version=version+1 WHERE id=?").run(now, win.id);
+  const inboxBefore = database.prepare("SELECT * FROM notifications ORDER BY id").all();
+  runtime.close();
+  dailyDb = new (require("node:sqlite").DatabaseSync)(database.name + ".hundo-daily.sqlite3");
+  const read = () => dailyDb.prepare("SELECT * FROM rooms WHERE id=?").get(room.id);
+  const originalInfo = JSON.parse(read().info);
+  now += 60_000;
+  const retryInfo = { ...originalInfo, finishedAt: now,
+    notificationReceipts: originalInfo.notificationReceipts.filter(id => id !== win.deduplication_key) };
+  dailyDb.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(retryInfo), room.id);
+  const retryRow = read();
+  runtime = createTargetRuntime(options());
+  await runtime.daily.runMaintenance();
+  assert.deepEqual(database.prepare("SELECT * FROM notifications ORDER BY id").all(), inboxBefore,
+    "The original inbox row, timestamps, read state and version are immutable on retry");
+  const acknowledged = { ...retryInfo, notificationReceipts: [...retryInfo.notificationReceipts, win.deduplication_key] };
+  assert.deepEqual(JSON.parse(read().info), acknowledged, "Normal maintenance restores only the missing acknowledgement");
+  assert.deepEqual({ ...read(), info: retryRow.info }, { ...retryRow }, "Other room columns remain unchanged");
+  await runtime.daily.runMaintenance();
+  assert.deepEqual(JSON.parse(read().info), acknowledged, "Repeated maintenance does not duplicate receipts");
+  runtime.close();
+  const conflictInfo = { ...retryInfo, winners: retryInfo.winners.map(winner => ({ ...winner, points: winner.points + 1 })) };
+  dailyDb.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(conflictInfo), room.id);
+  const conflictRow = read();
+  runtime = createTargetRuntime(options());
+  await runtime.daily.runMaintenance();
+  assert.deepEqual(database.prepare("SELECT * FROM notifications ORDER BY id").all(), inboxBefore);
+  assert.deepEqual(read(), conflictRow, "A genuinely different win payload must not receive an acknowledgement");
+  } finally {
+    runtime.close();
+    dailyDb?.close();
+  }
+});
+
 test("Hundo Daily plays a room through authenticated HTTP without changing season records", async (t) => {
   const database = createDatabase(t);
   seedComposedMatchupOccurrenceScope(database, 9000);
