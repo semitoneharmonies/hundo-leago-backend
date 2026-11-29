@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const zlib = require("node:zlib");
 const { Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
+const { DatabaseSync, backup } = require("node:sqlite");
 const { openReadonlyDatabase } = require("../../infrastructure/database/connection");
 const { assertDatabaseIdentity } = require("../../infrastructure/database/databaseIdentity");
 const { inspectDatabase } = require("../../infrastructure/database/sqliteBackup");
@@ -39,11 +40,14 @@ function sidecarPath(databasePath, config) {
   return file;
 }
 function dailyType(file) {
-  const db = openReadonlyDatabase({ databasePath: file });
+  // Daily's writer uses node:sqlite. Mixing SQLite libraries for the same live file
+  // can release its POSIX locks when a connection from the other library closes.
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
-    demand(db.pragma("application_id", { simple: true }) === APPLICATION_ID && db.pragma("user_version", { simple: true }) === 1, "DAILY_BACKUP_TYPE_INVALID");
+    db.exec("PRAGMA busy_timeout=5000");
+    demand(db.prepare("PRAGMA application_id").get().application_id === APPLICATION_ID && db.prepare("PRAGMA user_version").get().user_version === 1, "DAILY_BACKUP_TYPE_INVALID");
     const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(x => x.name);
-    demand(["rooms", "sent_reminders", "slates"].every(name => tables.includes(name)) && tables.every(name => ["rooms", "sent_reminders", "slates", "daily_profiles"].includes(name)), "DAILY_BACKUP_TYPE_INVALID");
+    demand(["rooms", "sent_reminders", "slates"].every(name => tables.includes(name)) && tables.every(name => ["rooms", "sent_reminders", "slates", "daily_profiles", "daily_notification_preferences"].includes(name)), "DAILY_BACKUP_TYPE_INVALID");
   } finally { db.close(); }
 }
 const namespace = config => config.objectStorage.prefix + "companions/daily/";
@@ -121,8 +125,8 @@ async function createDailyCompanionBackup({ file, workDirectory, config, objectS
   demand(sourceBytes > 0 && sourceBytes <= MAX_PLAIN_BYTES, "DAILY_BACKUP_SIZE_LIMIT");
   const space = fs.statfsSync(workDirectory);
   demand(space.bavail * space.bsize >= 4 * sourceBytes + 64 * 1024 * 1024, "DAILY_BACKUP_DISK_SPACE_INSUFFICIENT");
-  const snapshot = path.join(workDirectory, "snapshot.sqlite3"), source = openReadonlyDatabase({ databasePath: file });
-  try { await source.backup(snapshot); } finally { source.close(); }
+  const snapshot = path.join(workDirectory, "snapshot.sqlite3"), source = new DatabaseSync(file, { readOnly: true });
+  try { source.exec("PRAGMA busy_timeout=5000"); await backup(source, snapshot); } finally { source.close(); }
   fs.chmodSync(snapshot, 0o600); dailyType(snapshot);
   const inspection = inspectDatabase(snapshot), plainSize = fs.statSync(snapshot).size;
   demand(plainSize <= MAX_PLAIN_BYTES, "DAILY_BACKUP_SIZE_LIMIT");

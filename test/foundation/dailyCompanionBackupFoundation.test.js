@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+const { DatabaseSync } = require("node:sqlite");
 const Database = require("better-sqlite3");
 const { createDailyCompanionBackupJob, restoreDailyCompanionBackupToCleanPath, APPLICATION_ID } = require("../../src/operations/backups/createDailyCompanionBackup");
 const { calculateExternalManifestChecksum } = require("../../src/operations/backups/createEncryptedOffsiteBackup");
@@ -11,7 +13,7 @@ const { canonicalize } = require("../../src/infrastructure/migration/sourceInven
 
 const HOUR = 3_600_000;
 const digest = body => crypto.createHash("sha256").update(body).digest("hex");
-function fixture(t, { daily = true, profiles = true } = {}) {
+function fixture(t, { daily = true, profiles = true, preferences = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "daily-backup-test-"));
   const persistentRoot = path.join(root, "persistent"), scratch = path.join(root, "scratch");
   fs.mkdirSync(persistentRoot); fs.mkdirSync(scratch);
@@ -23,7 +25,7 @@ function fixture(t, { daily = true, profiles = true } = {}) {
   const sidecar = databasePath + ".hundo-daily.sqlite3";
   let writer;
   function initialize() {
-    writer = new Database(sidecar); writer.pragma("journal_mode=WAL");
+    writer = new DatabaseSync(sidecar); writer.exec("PRAGMA journal_mode=WAL");
     writer.exec(`CREATE TABLE slates(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
       CREATE TABLE rooms(id TEXT PRIMARY KEY,slate_id TEXT REFERENCES slates(id),info TEXT NOT NULL,play TEXT NOT NULL);
       CREATE TABLE sent_reminders(room_id TEXT,user_id TEXT,starts_at INTEGER,PRIMARY KEY(room_id,user_id,starts_at));
@@ -31,6 +33,7 @@ function fixture(t, { daily = true, profiles = true } = {}) {
     writer.prepare("INSERT INTO slates VALUES (?,?)").run("slate-a", '{"players":[{"id":"1"}]}');
     writer.prepare("INSERT INTO rooms VALUES (?,?,?,?)").run("room-a", "slate-a", '{"members":[{"id":"manager-a"}]}', '{"lots":[{"playerId":"1","bids":[{"userId":"manager-a","amount":7}]}]}');
     if (profiles) { writer.exec("CREATE TABLE daily_profiles(user_id TEXT PRIMARY KEY,appearance TEXT NOT NULL)"); writer.prepare("INSERT INTO daily_profiles VALUES (?,?)").run("manager-a", '{"patternTemplate":"even-two","primaryColour":"#123456","secondaryColour":"#abcdef","tertiaryColour":null}'); }
+    if (preferences) { writer.exec("CREATE TABLE daily_notification_preferences(user_id TEXT PRIMARY KEY,preferences TEXT NOT NULL)"); writer.prepare("INSERT INTO daily_notification_preferences VALUES (?,?)").run("manager-a", '{"enabled":true,"reminder":true,"start":true,"idle":true,"end":true,"win":true,"roomCreated":false}'); }
     return writer;
   }
   if (daily) initialize();
@@ -47,10 +50,10 @@ function fixture(t, { daily = true, profiles = true } = {}) {
     async getPrivateObject({ objectKey }) { calls.push(["get", objectKey]); if (failGet && objectKey.endsWith(".enc")) throw new Error("simulated storage failure with secret detail"); return { body: Buffer.from(objects.get(objectKey)) }; },
   };
   const jobs = [];
-  function job(overrides = {}) {
-    const value = createDailyCompanionBackupJob({ databasePath, config, objectStorage: storage, backendBuildId: "fixture-build", logger: { info: (...args) => logs.push(args), error: (...args) => logs.push(args) }, temporaryRoot: scratch, nowMs: () => clock, ...overrides }); jobs.push(value); return value;
+  function job(overrides = {}, createJob = createDailyCompanionBackupJob) {
+    const value = createJob({ databasePath, config, objectStorage: storage, backendBuildId: "fixture-build", logger: { info: (...args) => logs.push(args), error: (...args) => logs.push(args) }, temporaryRoot: scratch, nowMs: () => clock, ...overrides }); jobs.push(value); return value;
   }
-  t.after(async () => { for (const value of jobs) await value.close(); if (writer?.open) writer.close(); assert.equal(fs.realpathSync(root), root); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { for (const value of jobs) await value.close(); if (writer?.isOpen) writer.close(); assert.equal(fs.realpathSync(root), root); fs.rmSync(root, { recursive: true, force: true }); });
   return { root, scratch, persistentRoot, databasePath, sidecar, config, storage, objects, calls, logs, job, initialize, writer: () => writer, advance: ms => { clock += ms; }, failGet: value => { failGet = value; } };
 }
 
@@ -61,7 +64,7 @@ test("absent Daily store skips without creating files or writing to storage, the
   f.initialize(); assert.equal((await job.run()).status, "verified");
 });
 
-test("online WAL snapshot, private encryption, offsite GET and isolated restore retain rooms, bids and optional profiles", async t => {
+test("online WAL snapshot, private encryption, offsite GET and isolated restore retain rooms, bids, profiles and notification preferences", async t => {
   const f = fixture(t), mainBefore = fs.readFileSync(f.databasePath), walBefore = fs.readFileSync(f.sidecar + "-wal");
   const result = await f.job().run(); assert.equal(result.status, "verified");
   assert.ok(f.calls.some(([method, key]) => method === "get" && key.endsWith(".enc")));
@@ -73,13 +76,13 @@ test("online WAL snapshot, private encryption, offsite GET and isolated restore 
   assert.equal(f.objects.get(manifest.storageObjectKey).includes(Buffer.from("manager-a")), false);
   const target = path.join(f.scratch, "verified.sqlite3");
   const restored = await restoreDailyCompanionBackupToCleanPath({ manifestObjectKey: result.manifestObjectKey, config: f.config, objectStorage: f.storage, temporaryRoot: f.scratch, targetDatabasePath: target });
-  assert.equal(restored.status, "verified"); assert.equal(restored.inspection.rowCounts.daily_profiles, 1); assert.equal(restored.inspection.foreignKeyViolationCount, 0);
+  assert.equal(restored.status, "verified"); assert.equal(restored.inspection.rowCounts.daily_profiles, 1); assert.equal(restored.inspection.rowCounts.daily_notification_preferences, 1); assert.equal(restored.inspection.foreignKeyViolationCount, 0);
   const db = new Database(target, { readonly: true });
-  try { for (const table of ["rooms", "slates", "daily_profiles", "sent_reminders"]) assert.deepEqual(db.prepare("SELECT * FROM " + table).all(), f.writer().prepare("SELECT * FROM " + table).all()); } finally { db.close(); }
+  try { for (const table of ["rooms", "slates", "daily_profiles", "daily_notification_preferences", "sent_reminders"]) assert.deepEqual(db.prepare("SELECT * FROM " + table).all(), f.writer().prepare("SELECT * FROM " + table).all().map(row => ({ ...row }))); } finally { db.close(); }
 });
 
 test("legacy Daily without profiles restores, and same-hour restarts validate the immutable receipt without another upload", async t => {
-  const f = fixture(t, { profiles: false }), first = f.job();
+  const f = fixture(t, { profiles: false, preferences: false }), first = f.job();
   const result = await first.run(); assert.equal(result.status, "verified");
   const puts = f.calls.filter(([method]) => method === "put").length;
   assert.deepEqual(await first.run(), { status: "skipped", reason: "not-due" });
@@ -98,12 +101,61 @@ test("failed verification publishes no success receipt, logs no sensitive error,
   f.advance(300_001); assert.equal((await job.run()).status, "verified");
 });
 
-test("wrong parent identity or Daily application type fails without uploading or changing source", async t => {
+test("wrong parent identity, Daily application type or unknown table fails without uploading or changing source", async t => {
   const f = fixture(t), bytes = fs.readFileSync(f.databasePath);
   assert.equal((await f.job({ config: { ...f.config, databaseId: "different-parent" } }).run()).status, "failed");
-  f.writer().pragma("application_id=123");
+  f.writer().exec("PRAGMA application_id=123");
+  assert.equal((await f.job().run()).status, "failed");
+  f.writer().exec(`PRAGMA application_id=${APPLICATION_ID}; CREATE TABLE unknown_extension(secret TEXT)`);
   assert.equal((await f.job().run()).status, "failed");
   assert.equal(f.calls.length, 0); assert.deepEqual(fs.readFileSync(f.databasePath), bytes);
+});
+
+test("Daily backup probes and snapshots preserve native writer locks and committed data", async t => {
+  const f = fixture(t, { preferences: false });
+  const connection = require("../../src/infrastructure/database/connection");
+  const modulePath = require.resolve("../../src/operations/backups/createDailyCompanionBackup");
+  const originalOpen = connection.openReadonlyDatabase, cachedModule = require.cache[modulePath];
+  let mixedDailyReads = 0, createJob;
+  // Guard the one-engine contract on Windows too; the child checks actual OS locks on Linux.
+  try {
+    connection.openReadonlyDatabase = input => { if (input.databasePath === f.sidecar) mixedDailyReads++; return originalOpen(input); };
+    delete require.cache[modulePath];
+    createJob = require(modulePath).createDailyCompanionBackupJob;
+  } finally { connection.openReadonlyDatabase = originalOpen; require.cache[modulePath] = cachedModule; }
+  function child(mode) {
+    const code = `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:process.argv[2]==='read'});db.exec('PRAGMA busy_timeout=100');let result;
+      try { if(process.argv[2]==='read') result={ids:db.prepare('SELECT id FROM rooms ORDER BY id').all().map(row=>row.id)};
+        else {db.exec('BEGIN IMMEDIATE; ROLLBACK');result={acquired:true};} }
+      catch(error){result={acquired:false,busy:error.errcode===5};}finally{db.close();}process.stdout.write(JSON.stringify(result));`;
+    const output = spawnSync(process.execPath, ["-e", code, f.sidecar, mode], { cwd: f.scratch, encoding: "utf8", timeout: 5000,
+      env: { ...process.env, NODE_NO_WARNINGS: "1", TEMP: f.scratch, TMP: f.scratch, TMPDIR: f.scratch } });
+    assert.equal(output.status, 0, output.stderr || output.error?.message);
+    return JSON.parse(output.stdout);
+  }
+  const head = f.storage.headPrivateObject;
+  let contender;
+  f.storage.headPrivateObject = async input => {
+    if (!contender && input.objectKey.includes("/occurrences/")) contender = child("contend");
+    return head(input);
+  };
+  const writer = f.writer();
+  writer.exec("BEGIN IMMEDIATE");
+  writer.prepare("INSERT INTO rooms VALUES(?,?,?,?)").run("room-pending", "slate-a", '{"members":[]}', '{"lots":[]}');
+  const result = await f.job({}, createJob).run();
+  assert.equal(result.status, "verified");
+  assert.deepEqual(contender, { acquired: false, busy: true });
+  assert.equal(mixedDailyReads, 0, "live Daily must never be opened by a second SQLite library");
+  assert.equal(writer.isTransaction, true, "backup preserves the active source transaction");
+  assert.equal(writer.prepare("SELECT count(*) AS n FROM rooms").get().n, 2);
+  assert.deepEqual(child("read"), { ids: ["room-a"] });
+  const target = path.join(f.scratch, "committed-only.sqlite3");
+  await restoreDailyCompanionBackupToCleanPath({ manifestObjectKey: result.manifestObjectKey, config: f.config,
+    objectStorage: f.storage, temporaryRoot: f.scratch, targetDatabasePath: target });
+  const restored = new DatabaseSync(target, { readOnly: true });
+  try { assert.deepEqual(restored.prepare("SELECT id FROM rooms ORDER BY id").all().map(row => row.id), ["room-a"]); } finally { restored.close(); }
+  writer.exec("COMMIT"); writer.close();
+  assert.deepEqual(child("read"), { ids: ["room-a", "room-pending"] }, "committed writes survive writer restart");
 });
 
 test("isolated recovery rejects wrong identity, bad authentication, persistent and existing targets", async t => {
