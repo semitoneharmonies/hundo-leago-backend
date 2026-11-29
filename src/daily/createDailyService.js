@@ -9,6 +9,7 @@ const { requireActor } = require("./dailyRoom");
 const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences } = require("./dailyNotifications");
 const { spectatorChatSetting } = require("./dailyChat");
 const { validateCapSavingsBonus } = require("./dailyTeamScore");
+const { validateLeaderboardQuery, validateHistoryQuery } = require("./dailyHistory");
 
 const MINUTE = 60_000;
 
@@ -24,7 +25,7 @@ function dateAfter(date, offset) {
 }
 
 function createDailyService({ filename, clock = Date.now, feed = createHundoDailyFeed({ nowMs: clock }),
-  openStore = createDailyStore, push, subscriptions, notify, notificationInbox, publishChatChange = () => {}, backgroundEnabled = false, logger, liveStatistics = null, recordAggregateMetrics = null } = {}) {
+  openStore = createDailyStore, push, subscriptions, notify, notificationInbox, publishChatChange = () => {}, backgroundEnabled = false, logger, liveStatistics = null, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map() } = {}) {
   const liveDisplay = liveStatistics ? createDailyLiveDisplay({ liveStatistics }) : null;
   let store, timer, maintenance, notificationDelivery, pushDelivery, stopped = false;
   let nextScoring = 0;
@@ -34,7 +35,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
 
   function existing() {
     if (!store && !stopped && filename !== ":memory:" && existsSync(filename)) {
-      store = openStore({ filename, clock, existingOnly: true, recordAggregateMetrics });
+      store = openStore({ filename, clock, existingOnly: true, recordAggregateMetrics, roomCreatedRecipients, usernames });
     }
     return store;
   }
@@ -45,7 +46,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
   }
   function writable() {
     if (stopped) fail(503, "DAILY_UNAVAILABLE", "Hundo Daily is restarting.");
-    if (!store) store = openStore({ filename, clock, recordAggregateMetrics });
+    if (!store) store = openStore({ filename, clock, recordAggregateMetrics, roomCreatedRecipients, usernames });
     startTimer();
     return store;
   }
@@ -254,6 +255,24 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
   // A fresh install opens its sidecar only on the first room creation. Existing rooms
   // resume after a restart even when no manager has the page open.
   return {
+    recentWinners: ({ actor }) => {
+      requireActor(actor);
+      return existing()?.listRecentWinners({ actor }) || { rooms: [] };
+    },
+    leaderboard: ({ actor, query }) => {
+      requireActor(actor); const sorting = validateLeaderboardQuery(query);
+      return existing()?.getLeaderboard({ actor, query }) || { entries: [], totalParticipants: 0, ...sorting };
+    },
+    history: ({ actor, query }) => {
+      requireActor(actor); validateHistoryQuery(query);
+      return existing()?.listHistory({ actor, query }) || { rooms: [], totalRooms: 0, nextOffset: null };
+    },
+    historyRoom: ({ actor, roomId }) => {
+      requireActor(actor);
+      const current = existing();
+      if (!current) fail(404, "DAILY_HISTORY_NOT_FOUND", "This completed room could not be found.");
+      return { room: current.getHistoryRoom({ actor, roomId }) };
+    },
     notifications: input => notificationInbox?.list(input) || { notifications: [], unreadCount: 0 },
     readNotifications: input => notificationInbox?.read(input) || { changedCount: 0 },
     notificationSettings: ({ actor }) => { requireActor(actor); return existing()?.getNotificationSettings({ actor }) || { preferences: { ...DEFAULT_DAILY_PREFERENCES } }; },

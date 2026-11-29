@@ -2,6 +2,10 @@ const express = require("express");
 
 const base = "/api/v1/daily";
 const endpoints = [
+  ["GET", base + "/recent-winners", "recentWinners"],
+  ["GET", base + "/leaderboard", "leaderboard"],
+  ["GET", base + "/history", "history"],
+  ["GET", base + "/history/:roomId", "historyRoom"],
   ["GET", base + "/notifications", "notifications"],
   ["POST", base + "/notifications/read", "readNotifications"],
   ["GET", base + "/notification-settings", "notificationSettings"],
@@ -37,14 +41,14 @@ function createHundoDailyRouter({ requestSecurity, service, getActor, nowMs, pla
           const session = reading ? requestSecurity.getSessionBootstrap(request) : requestSecurity.getAuthenticatedSession(request);
           const data = await service[action]({
             actor: getActor(session), roomId: request.params.roomId,
-            input: request.body, requestId: request.get("idempotency-key"),
+            input: request.body, query: request.query, requestId: request.get("idempotency-key"),
           });
           // Present new and previously saved rooms with the same current season
           // ordering. Totals are private to the ranking feed, never stored in a room.
           if (data.room?.availablePlayers?.length > 1 && service.orderPlayerPool) {
             data.room.availablePlayers = await service.orderPlayerPool(data.room.date, data.room.availablePlayers);
           }
-          if (data.room && playerDetails) data.room = playerDetails.project(data.room);
+          if (data.room && playerDetails && action !== "historyRoom") data.room = playerDetails.project(data.room);
           response.set("Cache-Control", "private, no-store").json({
             data, meta: { requestId: requestSecurity.getRequestId(request), serverNowMs: nowMs() },
           });

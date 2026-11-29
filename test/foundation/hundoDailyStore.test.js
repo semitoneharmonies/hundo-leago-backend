@@ -72,7 +72,7 @@ test("practice starts immediately after puck drop, locks on its own clock, and s
   hasCode(() => store.bid({ roomId, actor: host, playerId: "7", amount: 3 }), "DAILY_AUCTION_INACTIVE");
   store.updateScores({ roomId, pointsByPlayerId: { 1: 354, 2: 0 }, final: true });
   assert.equal(view().members[1].hockeyPoints, 3.54);
-  assert.deepEqual(view().winners, [{ id: guest.id, name: guest.name, points: 4.09 }]);
+  assert.deepEqual(view().winners.map(({ comment, ...winner }) => winner), [{ id: guest.id, name: guest.name, points: 4.09 }]);
 });
 
 test("separate scheduled and practice rooms survive an NHL clock change on the same date", (t) => {
@@ -193,7 +193,7 @@ for (const mode of ["scheduled", "practice"]) {
     store.updateScores({ roomId, pointsByPlayerId, final: true });
     assert.equal(view().phase, "finished");
     assert.equal(view().members[1].hockeyPoints, 14);
-    assert.deepEqual(view().winners, [{ ...guest, points: 17.19 }]);
+    assert.deepEqual(view().winners.map(({ comment, ...winner }) => winner), [{ ...guest, points: 17.19 }]);
     assert.deepEqual(store.listScoringRooms(), []);
     assert.equal(store.closeRoom({ roomId, actor: host }).phase, "closed");
   });
@@ -404,7 +404,7 @@ test("a manager's rooms have independent pools, reservations and results", (t) =
   store.updateScores({ roomId, pointsByPlayerId: { 1: 225, 2: 124 }, final: true });
   const first = store.getRoom({ actor: host, roomId });
   const second = store.getRoom({ actor: host, roomId: parallelRoom });
-  assert.deepEqual(first.winners, [{ id: host.id, name: host.name, points: 2.28 }]);
+  assert.deepEqual(first.winners.map(({ comment, ...winner }) => winner), [{ id: host.id, name: host.name, points: 2.28 }]);
   assert.equal(second.phase, "locked");
   assert.deepEqual(second.winners, []);
   assert.equal(first.members[0].roster[0].price, 94);

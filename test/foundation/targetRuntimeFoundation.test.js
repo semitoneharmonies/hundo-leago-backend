@@ -1297,6 +1297,57 @@ test("Hundo Daily damaged sidecar is isolated from production composition and le
   assert.equal(fs.readFileSync(sidecar, "utf8"), "not a Daily database");
 });
 
+test("Hundo Daily room-created notifications reach active nonmembers and deduplicate persisted inbox delivery", async t => {
+  const database = createDatabase(t);
+  const slate = { date: "2026-07-22", firstGameAt: NOW_MS + 4 * 60 * 60_000,
+    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" }] };
+  const runtime = createTargetRuntime(runtimeOptions(database, {
+    dailyFeed: { getSchedule: async () => slate, getSlate: async () => slate,
+      getScores: async () => ({ final: false, pointsByPlayerId: {} }) },
+  }));
+  try {
+    const insert = database.prepare(`INSERT INTO users
+      (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+      VALUES (?,?,?,?,?,?,1,1,1)`);
+    const accounts = [[8151, "Host", "active"], [8152, "Observer", "active"], [8153, "Inactive", "deactivated"],
+      [8154, "Pending", "pending_credential_setup"], [8155, "Leaving", "active"]];
+    for (const [id, name, status] of accounts) insert.run(uuid(id), name.toLowerCase() + "@example.test",
+      name.toLowerCase() + "@example.test", name, name.toLowerCase(), status);
+    assert.equal(database.prepare("SELECT count(*) AS n FROM league_memberships").get().n, 0);
+    const create = { actor: { id: uuid(8151), name: "Host" }, requestId: "created-once",
+      input: { name: "Universal Daily", capacity: 3, slateDate: slate.date,
+        auctionStartsAt: new Date(NOW_MS + 60 * 60_000).toISOString() } };
+    const { room } = await runtime.daily.create(create);
+    database.prepare("UPDATE users SET status='deactivated' WHERE id=?").run(uuid(8155));
+    const usersBefore = database.prepare("SELECT * FROM users ORDER BY id").all();
+    await runtime.daily.runMaintenance();
+    const rows = database.prepare("SELECT * FROM notifications WHERE event_type='daily_room_created' ORDER BY user_id").all();
+    assert.deepEqual(rows.map(row => row.user_id), [uuid(8152)]);
+    assert.equal(rows[0].league_id, null);
+    assert.equal(rows[0].related_feature, "daily");
+    assert.equal(rows[0].related_record_id, room.id);
+    assert.deepEqual(JSON.parse(rows[0].message_data_json), { roomId: room.id, roomName: room.name });
+    const db = new (require("node:sqlite").DatabaseSync)(database.name + ".hundo-daily.sqlite3");
+    try { db.prepare("UPDATE rooms SET info=json_remove(info,'$.notificationReceipts') WHERE id=?").run(room.id); }
+    finally { db.close(); }
+    const sidecar = require("../../src/daily/createDailyStore").createDailyStore({
+      filename: database.name + ".hundo-daily.sqlite3", clock: () => NOW_MS, existingOnly: true,
+    });
+    try {
+      sidecar.syncRoomSchedule(room.id, { ...slate, firstGameAt: NOW_MS + 75 * 60_000 });
+      const replay = (await runtime.daily.create(create)).room;
+      assert.equal(replay.id, room.id);
+      assert.notEqual(replay.auctionStartsAt, room.auctionStartsAt, "Earlier puck drop changes the auction time before retrying delivery");
+      await runtime.daily.runMaintenance();
+      assert.deepEqual(sidecar.listDueNotifications().filter(notice => notice.type === "daily_room_created"), [],
+        "An already-persisted creation notice must acknowledge successfully after a schedule change");
+    } finally { sidecar.close(); }
+    assert.deepEqual(database.prepare("SELECT * FROM notifications WHERE event_type='daily_room_created' ORDER BY user_id").all(), rows);
+    assert.deepEqual(database.prepare("SELECT * FROM users ORDER BY id").all(), usersBefore);
+    assert.equal(database.prepare("SELECT count(*) AS n FROM league_memberships").get().n, 0);
+  } finally { runtime.close(); }
+});
+
 test("Hundo Daily plays a room through authenticated HTTP without changing season records", async (t) => {
   const database = createDatabase(t);
   seedComposedMatchupOccurrenceScope(database, 9000);
@@ -1369,7 +1420,7 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
       if (status === 200) {
         assert.equal(json.meta.serverNowMs, now);
         assert.ok(json.meta.requestId);
-        if (json.data.room) {
+        if (json.data.room && !path.startsWith("history/")) {
           for (const p of [...json.data.room.availablePlayers, ...json.data.room.auctions,
             ...json.data.room.members.flatMap(member => member.roster)]) {
             assert.equal(p.injury.status, p.id === "88" ? "injured" : "unknown");
@@ -1384,8 +1435,17 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send("profile", null, null, 401);
     await send("notifications", null, null, 401);
     await send("notification-settings", null, null, 401);
+    await send("leaderboard", null, null, 401);
+    await send("recent-winners", null, null, 401);
+    await send("history", null, null, 401);
+    await send("history/missing", null, null, 401);
+    assert.deepEqual(await send("leaderboard", host), { entries: [], totalParticipants: 0, sort: "wins", direction: "desc" });
+    assert.deepEqual(await send("history", host), { rooms: [], totalRooms: 0, nextOffset: null });
+    assert.deepEqual(await send("recent-winners", host), { rooms: [] });
+    await send("leaderboard?sort=unknown", host, null, 400);
+    await send("history?limit=51", host, null, 400);
     assert.deepEqual(await send("notifications", host), { notifications: [], unreadCount: 0 });
-    const dailyPreferences = { enabled: true, reminder: true, start: true, idle: true, end: true, win: true };
+    const dailyPreferences = { enabled: true, reminder: true, start: true, idle: true, end: true, win: true, roomCreated: true };
     assert.deepEqual(await send("notification-settings", host), { preferences: dailyPreferences });
     assert.deepEqual((await send("profile", host)).profile, { appearance: null });
     assert.equal(fs.existsSync(sidecar), false, "Profile GET cannot create the Daily sidecar");
@@ -1445,7 +1505,10 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     assert.equal((await send("reminders", guest)).reminders[0].roomId, room.id);
     await runtime.daily.runMaintenance();
     await runtime.daily.runMaintenance();
-    assert.deepEqual(sent.map(p => p.url), ["/daily/rooms/" + room.id]);
+    assert.deepEqual(sent.map(p => ({ title: p.title, url: p.url })), [
+      { title: "Hundo Daily · New Daily room", url: "/daily/rooms/" + room.id },
+      { title: "Hundo Daily · Auction starts soon", url: "/daily/rooms/" + room.id },
+    ]);
     const reminderRows = database.prepare("SELECT * FROM notifications WHERE event_type='daily_auction_reminder'").all();
     assert.equal(reminderRows.length, 2);
     assert.ok(reminderRows.every(row => row.league_id === null && row.related_record_id === room.id));
@@ -1491,7 +1554,10 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     assert.equal((await send(path + "/chat", host)).readOnly, true);
     await send(path + "/chat", guest, { text: "Too late" }, 409, { "Idempotency-Key": "chat-final" });
     await send(path + "/chat/reactions", guest, reaction, 409);
-    assert.deepEqual((await send("rooms", host)).rooms[0].winners, [{ id: uuid(8111), name: "Host", points: 3.98 }]);
+    const finalWinners = (await send("rooms", host)).rooms[0].winners;
+    assert.deepEqual(finalWinners.map(({ comment, ...winner }) => winner), [{ id: uuid(8111), name: "Host", points: 3.98 }]);
+    assert.equal(typeof finalWinners[0].comment, "string");
+    assert.ok(finalWinners[0].comment.length > 0);
     await runtime.daily.runMaintenance();
     const wins = database.prepare("SELECT * FROM notifications WHERE event_type='daily_room_won'").all();
     assert.equal(wins.length, 1);
@@ -1518,18 +1584,38 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send(path + "/close", guest, {}, 403);
     await send(path + "/close", host, {});
     assert.deepEqual((await send("rooms", host)).rooms, []);
+    await send(path, host, null, 410);
+    const history = await send("history?limit=1&offset=0", guest);
+    assert.equal(history.totalRooms, 1);
+    assert.equal(history.nextOffset, null);
+    assert.equal(history.rooms[0].id, room.id);
+    assert.equal(history.rooms[0].archived, true);
+    assert.deepEqual(history.rooms[0].winners, finalWinners);
+    const recent = await send("recent-winners", guest);
+    assert.equal(recent.rooms.length, 1); assert.equal(recent.rooms[0].archived, true);
+    assert.deepEqual(recent.rooms[0].winners, finalWinners);
+    assert.equal(recent.rooms[0].expiresAt, new Date(now + 86_400_000).toISOString());
+    const archived = (await send("history/" + room.id, guest)).room;
+    assert.equal(archived.phase, "finished"); assert.equal(archived.canClose, false); assert.equal(archived.canJoin, false);
+    assert.equal(archived.members.find(member => member.id === uuid(8111)).spent, 10);
+    assert.equal(archived.members.find(member => member.id === uuid(8111)).roster[0].injury, undefined,
+      "History must not attach present-day injury information to a final roster");
+    await send("history/" + another.id, guest, null, 404);
+    const leaders = await send("leaderboard?sort=wins&direction=desc", guest);
+    assert.deepEqual(leaders.entries.map(entry => [entry.username, entry.wins, entry.participations, entry.averageTeamSalary]),
+      [["Host", 1, 1, 10], ["Guest", 0, 1, 0]]);
     assert.deepEqual(snapshot(), before);
     assert.deepEqual(database.prepare("SELECT * FROM notifications WHERE related_feature IS NULL OR related_feature<>'daily' ORDER BY id").all(), priorNotifications);
   } finally { runtime.close(); }
 });
 
 describe("M3-19 exact target endpoint dispatch", () => {
-  test("declares 250 unique method/path contracts across the exact router set", () => {
-    assert.equal(TARGET_ENDPOINTS.length, 250);
+  test("declares 254 unique method/path contracts across the exact router set", () => {
+    assert.equal(TARGET_ENDPOINTS.length, 254);
     assert.equal(
       new Set(TARGET_ENDPOINTS.map(({ method, path }) => `${method} ${path}`))
         .size,
-      250
+      254
     );
     assert.deepEqual(TARGET_ROUTER_KEYS, [
       "accountProfile",
@@ -2840,7 +2926,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     assert.equal(job.created_at_ms, NOW_MS);
     assert.equal(job.updated_at_ms, NOW_MS);
     assert.equal(job.version, 1);
-    assert.equal(TARGET_ENDPOINTS.length, 250);
+    assert.equal(TARGET_ENDPOINTS.length, 254);
   });
 
   for (const dailyStaging of [false, true]) test(`runs FAD readiness through the composed target runtime and opens every Candidate Card atomically (daily staging: ${dailyStaging})`, async (t) => {

@@ -3813,6 +3813,11 @@ function createTargetRuntime({
   });
   const daily = createDailyService({
     recordAggregateMetrics: events => aggregateAnalytics.recordSystemMetrics(events),
+    roomCreatedRecipients: () => database.prepare("SELECT id FROM users WHERE status='active' ORDER BY id").all().map(user => user.id),
+    usernames(userIds) {
+      const read = database.prepare("SELECT display_name FROM users WHERE id=?");
+      return new Map(userIds.flatMap(id => { const row = read.get(id); return row ? [[id, row.display_name]] : []; }));
+    },
     notificationInbox: require("../daily/createDailyNotificationInbox").createDailyNotificationInbox({ database, clock: () => securityFoundations.clock.nowMs() }),
     publishChatChange: require("../daily/dailyChat").createDailyChatPublisher({
       getIo: () => targetApplication?.get("io"),
@@ -3834,6 +3839,7 @@ function createTargetRuntime({
       return rows.map(row => JSON.parse(row.subscription_json));
     },
     notify(notice) {
+      if (notice.type === "daily_room_created" && !database.prepare("SELECT 1 FROM users WHERE id=? AND status='active'").get(notice.userId)) return;
       repositories.notificationWriter.insert({
         id: require("node:crypto").randomUUID(), userId: notice.userId, leagueId: null,
         eventType: notice.type, messageDataJson: JSON.stringify(notice.messageData),

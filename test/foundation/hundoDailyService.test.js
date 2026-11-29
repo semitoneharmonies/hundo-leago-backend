@@ -132,7 +132,7 @@ test("practice uses today's full NHL slate after puck drop with its own immediat
   assert.equal(daily.room(request).room.phase, "locked");
   await daily.runMaintenance();
   assert.equal(scoreCalls, 1);
-  assert.deepEqual(daily.room(request).room.winners, [{ id: host.id, name: host.name, points: 5.32 }]);
+  assert.deepEqual(daily.room(request).room.winners.map(({ comment, ...winner }) => winner), [{ id: host.id, name: host.name, points: 5.32 }]);
   assert.equal((await daily.create({ actor: host, input: practice, requestId: "practice-today" })).room.id, room.id);
   await assert.rejects(daily.create({ actor: host, input, requestId: "practice-today" }), { code: "DAILY_CREATE_CONFLICT" });
 });
@@ -205,7 +205,7 @@ test("background maintenance retries a failed push and a missing score, then pre
   assert.equal(daily.room(request).room.phase, "locked");
   now += minute;
   await daily.runMaintenance();
-  assert.deepEqual(daily.room(request).room.winners, [{ id: host.id, name: host.name, points: -0.45 }]);
+  assert.deepEqual(daily.room(request).room.winners.map(({ comment, ...winner }) => winner), [{ id: host.id, name: host.name, points: -0.45 }]);
   now += minute;
   await daily.runMaintenance();
   assert.equal(scoreCalls, 2);
@@ -245,5 +245,5 @@ test("maintenance scores a full practice roster before its time limit and only f
   await daily.runMaintenance();
   assert.equal(scoreCalls, 2);
   assert.equal(daily.room(request).room.phase, "finished");
-  assert.deepEqual(daily.room(request).room.winners, [{ ...host, points: 8.63 }]);
+  assert.deepEqual(daily.room(request).room.winners.map(({ comment, ...winner }) => winner), [{ ...host, points: 8.63 }]);
 });

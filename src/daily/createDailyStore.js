@@ -8,11 +8,12 @@ const { validateDailyAppearance } = require("./dailyProfile");
 const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences, dailyNotices } = require("./dailyNotifications");
 const { chatText, spectatorChatSetting, requireChatAccess, chatView } = require("./dailyChat");
 const { CAP_SAVINGS_VERSION, CLASSIC_VERSION, validateCapSavingsBonus } = require("./dailyTeamScore");
+const history = require("./dailyHistory");
 
 const DAILY_DATABASE_ID = 1212433457;
 const MEMBER_PHASES = new Set(["waiting", "auction"]);
 
-function createDailyStore({ filename, clock = Date.now, existingOnly = false, recordAggregateMetrics = null } = {}) {
+function createDailyStore({ filename, clock = Date.now, existingOnly = false, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map() } = {}) {
   const { DatabaseSync } = require("node:sqlite");
   if (!filename) throw new TypeError("Daily needs its own SQLite filename.");
   if (existingOnly) {
@@ -132,8 +133,9 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function getNotificationSettings({ actor }) { requireActor(actor); return { preferences: notificationPreferences(actor.id) }; }
   function updateNotificationSettings({ actor, input }) {
     requireActor(actor);
-    const value = validateDailyPreferences(input);
+    const changes = validateDailyPreferences(input);
     return transaction(() => {
+      const value = { ...notificationPreferences(actor.id), ...changes };
       db.exec("CREATE TABLE IF NOT EXISTS daily_notification_preferences (user_id TEXT PRIMARY KEY, preferences TEXT NOT NULL)");
       db.prepare("INSERT INTO daily_notification_preferences VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET preferences=excluded.preferences")
         .run(actor.id, JSON.stringify(value));
@@ -211,6 +213,50 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return { room: presentRoom(fromRow(row), slate, actor, clock()), slate };
   }
   function getRoom(input) { return readRoomForDisplay(input).room; }
+  const completedWhere = "json_extract(info,'$.finished')=1 AND COALESCE(json_extract(info,'$.void'),0)<>1";
+  const completedOrder = "json_extract(info,'$.finishedAt') DESC,date DESC,id DESC";
+  function namesFor(rooms) {
+    return usernames([...new Set(rooms.flatMap(room => room.members.map(member => member.id)))]);
+  }
+  function getLeaderboard({ actor, query }) {
+    requireActor(actor);
+    const sorting = history.validateLeaderboardQuery(query);
+    const rooms = db.prepare(`SELECT info,play FROM rooms WHERE ${completedWhere}
+      AND COALESCE(json_extract(info,'$.mode'),'scheduled')<>'practice' ORDER BY ${completedOrder}`).all().map(fromRow);
+    return history.leaderboard(rooms, namesFor(rooms), sorting);
+  }
+  function listHistory({ actor, query }) {
+    requireActor(actor);
+    const { limit, offset } = history.validateHistoryQuery(query);
+    const totalRooms = db.prepare(`SELECT count(*) AS n FROM rooms WHERE ${completedWhere}`).get().n;
+    const rooms = db.prepare(`SELECT info FROM rooms WHERE ${completedWhere} ORDER BY ${completedOrder} LIMIT ? OFFSET ?`)
+      .all(limit, offset).map(row => JSON.parse(row.info));
+    const names = namesFor(rooms);
+    return { rooms: rooms.map(room => history.historySummary(room, names)), totalRooms,
+      nextOffset: offset + rooms.length < totalRooms ? offset + rooms.length : null };
+  }
+  function getHistoryRoom({ actor, roomId }) {
+    requireActor(actor);
+    const row = db.prepare(`SELECT * FROM rooms WHERE id=? AND ${completedWhere}`).get(roomId);
+    if (!row) reject(404, "DAILY_HISTORY_NOT_FOUND", "This completed room could not be found.");
+    const room = fromRow(row);
+    const view = history.historyRoom(room, getSlate(row), namesFor([room]), clock());
+    view.members = view.members.map(member => ({ ...member, dailyAppearance: appearance(member.id) }));
+    return view;
+  }
+  function listRecentWinners({ actor }) {
+    requireActor(actor);
+    const now = clock(), day = 24 * 60 * MINUTE;
+    const rooms = db.prepare(`SELECT info FROM rooms WHERE ${completedWhere}
+      AND json_type(info,'$.finishedAt')='integer'
+      AND json_extract(info,'$.finishedAt')>? AND json_extract(info,'$.finishedAt')<=?
+      ORDER BY ${completedOrder}`).all(now - day, now).map(row => JSON.parse(row.info));
+    const names = namesFor(rooms);
+    return { rooms: rooms.map(room => {
+      const { id, name, mode, finishedAt, archived, winners } = history.historySummary(room, names);
+      return { id, name, mode, finishedAt, expiresAt: new Date(room.finishedAt + day).toISOString(), archived, winners };
+    }) };
+  }
   function canReadChat(roomId, userId) {
     requireChatAccess(JSON.parse(findRoom(roomId).info), userId);
     return true;
@@ -331,6 +377,8 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
         mode, firstGameAt: slate.firstGameAt, ...(mode === "practice" ? { practiceEndsAt: now + 30 * MINUTE } : {}),
         ...(scheduledStartsAt === undefined ? {} : { scheduledStartsAt, requestedAuctionStartsAt: scheduledStartsAt }),
         members: [member], winners: [], closed: false, finished: false, void: false,
+        createdAtMs: now,
+        roomCreatedRecipientIds: [...new Set(roomCreatedRecipients())].filter(id => typeof id === "string" && id && id !== actor.id),
         ...(typeof recordAggregateMetrics === "function" ? { analytics: { version: 1, started: false, completed: false, cancelled: false } } : {}),
       };
       if (info.analytics) { roomMetric(info, "created"); captureRoomAnalytics(info, now); }
@@ -413,10 +461,13 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function markPushNotificationSent(notice) {
     return transaction(() => {
       const row = findRoom(notice.roomId), room = fromRow(row);
-      if (!room.members.some(member => member.id === notice.userId)) return;
+      if (!canAcknowledgeNotice(room, notice)) return;
       room.pushNotificationReceipts = [...new Set([...(room.pushNotificationReceipts || []), notice.id])];
       save(row, room);
     });
+  }
+  function canAcknowledgeNotice(room, notice) {
+    return dailyNotices(room, notice.createdAtMs).some(candidate => candidate.id === notice.id && candidate.userId === notice.userId);
   }
   function pushTargetKey(notice, device) {
     return createHash("sha256").update(notice.id + ":" + (device.endpoint || JSON.stringify(device))).digest("hex");
@@ -427,6 +478,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function markPushTargetDelivered(notice, device) {
     return transaction(() => {
       const row = findRoom(notice.roomId), room = fromRow(row);
+      if (!canAcknowledgeNotice(room, notice)) return;
       room.pushTargetReceipts = [...new Set([...(room.pushTargetReceipts || []), pushTargetKey(notice, device)])];
       save(row, room);
     });
@@ -562,6 +614,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   }
 
   return {
+    getLeaderboard, listHistory, getHistoryRoom, listRecentWinners,
     captureAnalyticsStarts, getNotificationSettings, updateNotificationSettings, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
     listRooms: ({ actor } = {}) => visibleRows.all().map(row => summary(fromRow(row), actor, clock())),
     getRoom, readRoomForDisplay, getRoomDate, replayCreate, createRoom, joinRoom, bid, closeRoom, listScoringRooms, listStatsHydrationRooms, updateScores,

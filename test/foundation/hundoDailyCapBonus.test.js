@@ -63,7 +63,7 @@ test("new scheduled and practice rooms settle on adjusted totals and winner noti
     assert.equal(view().members[1].roster[0].points, 37, "player stats retain hockey points only");
     assert.deepEqual(view().winners, []);
     store.updateScores({ roomId: room.id, pointsByPlayerId: points, final: true });
-    assert.deepEqual(view().winners, [{ id: "B", name: "Manager B", points: 40.7 }]);
+    assert.deepEqual(view().winners.map(({ comment, ...winner }) => winner), [{ id: "B", name: "Manager B", points: 40.7 }]);
     const win = store.listDueNotifications().find(notice => notice.type === "daily_room_won");
     assert.equal(win.userId, "B");
     assert.equal(win.messageData.points, 40.7);
@@ -103,7 +103,7 @@ test("room rule survives restart and creation retries cannot upgrade old rooms o
   store.updateScores({ roomId: old.id, pointsByPlayerId: points, final: true });
   const legacy = store.getRoom({ actor: actors[0], roomId: old.id });
   assert.deepEqual(legacy.members.map(member => member.points), [40, 37, 34]);
-  assert.deepEqual(legacy.winners, [{ id: "A", name: "Manager A", points: 40 }]);
+  assert.deepEqual(legacy.winners.map(({ comment, ...winner }) => winner), [{ id: "A", name: "Manager A", points: 40 }]);
   const finalized = inspect.prepare("SELECT * FROM rooms WHERE id=?").get(old.id);
   assert.equal(JSON.parse(finalized.info).scoringVersion, undefined);
   store.updateScores({ roomId: old.id, pointsByPlayerId: { ...points, "1-0": 9000 }, final: true });
@@ -123,7 +123,7 @@ test("commissioner can disable the bonus for scheduled and practice rooms includ
     store.updateScores({roomId:room.id,pointsByPlayerId:points,final:true});
     const view=store.getRoom({actor:actors[0],roomId:room.id});
     assert.deepEqual(view.members.map(m=>m.points),[40,37,34]);
-    assert.deepEqual(view.winners,[{id:'A',name:'Manager A',points:40}]);
+    assert.deepEqual(view.winners.map(({ comment, ...winner }) => winner),[{id:'A',name:'Manager A',points:40}]);
   }
 });
 test("invalid cap bonus choices fail before feed reads or storage initialization", async()=>{

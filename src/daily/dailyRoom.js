@@ -2,6 +2,7 @@
 
 const { scoringCategories, playerScoringDetails, teamScoringDetails } = require("./dailyScoring");
 const { CLASSIC_VERSION, capBonusRatePercent, dailyTeamScore } = require("./dailyTeamScore");
+const { pickWinnerComment, winnerComment } = require("./dailyWinnerComments");
 
 const MINUTE = 60_000;
 const MINUTE_FLOOR_VERSION = "minute-floor-v1";
@@ -63,7 +64,8 @@ function summary(room, actor, now) {
     commissionerId: room.commissionerId, commissionerName: room.members.find(member => member.id === room.commissionerId)?.name ?? null,
     date: room.date, firstGameAt: iso(room.firstGameAt),
     mode: room.mode ?? "scheduled", auctionStartsAt: iso(auctionStart(room)),
-    auctionEndsAt: iso(Math.min(auctionEnd(room), rostersFilledAt(room, now) ?? Infinity)), phase: currentPhase, winners: room.winners,
+    auctionEndsAt: iso(Math.min(auctionEnd(room), rostersFilledAt(room, now) ?? Infinity)), phase: currentPhase,
+    winners: (room.winners || []).map(winner => ({ ...winner, comment: winnerComment(room, winner) })),
     canClose: currentPhase !== "closed" && (actor?.isAdmin === true ||
       (actor?.id === room.commissionerId && (currentPhase === "finished" || currentPhase === "void"))),
   };
@@ -136,7 +138,8 @@ function roomView(room, slate, actor, now) {
   return {
     ...detail,
     games: (slate.games ?? []).filter(game => game.awayTeam && game.homeTeam)
-      .map(({ id, awayTeam, homeTeam }) => ({ id, awayTeam, homeTeam })),
+      .map(({ id, awayTeam, homeTeam, startsAtMs }) => ({ id, awayTeam, homeTeam,
+        startsAtMs: Number.isSafeInteger(startsAtMs) && startsAtMs >= 0 ? startsAtMs : null })),
     members: room.members.map(({ id, name }) => {
       const { roster, spent, reserved, pointsHundredths } = teams.get(id);
       const mine = id === actor?.id;
@@ -220,7 +223,7 @@ function scoreRoom(room, pointsByPlayerId, final, voided, now) {
     let highest = -Infinity;
     for (const points of scores.values()) highest = Math.max(highest, points);
     room.winners = room.members.filter(({ id }) => scores.get(id) === highest)
-      .map(({ id, name }) => ({ id, name, points: highest }));
+      .map(({ id, name }) => ({ id, name, points: highest, comment: pickWinnerComment() }));
     room.finished = true;
     room.finishedAt = now;
   }
