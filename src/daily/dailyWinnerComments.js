@@ -47,10 +47,6 @@ const WINNER_COMMENTS = Object.freeze([
   "Be proud. Quietly, if possible.",
 ]);
 
-function pickWinnerComment() {
-  return WINNER_COMMENTS[randomInt(WINNER_COMMENTS.length)];
-}
-
 function winnerComment(room, winner) {
   if (typeof winner.comment === "string" && winner.comment.trim()) return winner.comment;
   // Legacy completed rooms get a consistent display without backfilling stored results.
@@ -58,4 +54,85 @@ function winnerComment(room, winner) {
   return WINNER_COMMENTS[seed % WINNER_COMMENTS.length];
 }
 
-module.exports = { WINNER_COMMENTS, pickWinnerComment, winnerComment };
+const key = (room, winner) => JSON.stringify([room.id, winner.id]);
+const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+function firstDraw(room) {
+  const cycle = room.winnerCommentCycle;
+  return cycle?.version === 1 && Number.isSafeInteger(cycle.firstDraw) && cycle.firstDraw > 0
+    ? cycle.firstDraw : null;
+}
+
+// Rebuild from durable assignments on every read/finalization. No process-local bag
+// can get ahead of a rolled-back result or another connection's committed draw.
+function createWinnerCommentCycle(rooms, { randomIndex = randomInt } = {}) {
+  const ordered = rooms.filter(room => room.winners?.length).slice().sort((a, b) => {
+    const left = firstDraw(a), right = firstDraw(b);
+    if (left !== null || right !== null) {
+      if (left === null) return -1;
+      if (right === null) return 1;
+      return left - right || compareText(a.id, b.id);
+    }
+    const time = room => Number.isSafeInteger(room.finishedAt) ? room.finishedAt : 0;
+    return time(a) - time(b) || compareText(a.date || "", b.date || "") || compareText(a.id, b.id);
+  });
+  const comments = new Map();
+  let remaining = [...WINNER_COMMENTS], previous = null, nextDraw = 1;
+  const custom = winner => typeof winner.comment === "string" && winner.comment.trim() && !WINNER_COMMENTS.includes(winner.comment);
+  function take(room, winner, tiedComments, random, reserved = new Set()) {
+    // Preserve historical custom copy without using one of the 41 catalog cards.
+    if (!random && custom(winner)) {
+      comments.set(key(room, winner), winner.comment); previous = winner.comment; nextDraw++;
+      return winner.comment;
+    }
+    if (remaining.length === 0) remaining = [...WINNER_COMMENTS];
+    let choices = remaining.length > 1 ? remaining.filter(comment => comment !== previous) : remaining;
+    const untied = choices.filter(comment => !tiedComments.has(comment));
+    if (untied.length) choices = untied;
+    let comment;
+    if (random) comment = choices[randomIndex(choices.length)];
+    else if (choices.includes(winner.comment)) comment = winner.comment;
+    else {
+      const unreserved = choices.filter(value => !reserved.has(value));
+      if (unreserved.length) choices = unreserved;
+      // Rank candidates separately so adding later unused assignments cannot shift
+      // a legacy fallback merely by changing an array index.
+      const rank = value => createHash("sha256").update(JSON.stringify([room.id, winner.id, value])).digest("hex");
+      comment = choices.reduce((best, value) => rank(value) < rank(best) ? value : best);
+    }
+    remaining.splice(remaining.indexOf(comment), 1);
+    previous = comment; tiedComments.add(comment); nextDraw++;
+    comments.set(key(room, winner), comment);
+    return comment;
+  }
+  const entries = ordered.flatMap(room => room.winners.map((winner, index) => ({ room, winner, index })));
+  let tiedComments;
+  for (let index = 0; index < entries.length; index++) {
+    const { room, winner, index: winnerIndex } = entries[index];
+    if (winnerIndex === 0) {
+      tiedComments = new Set();
+      if (firstDraw(room) !== null) nextDraw = Math.max(nextDraw, firstDraw(room));
+    }
+    // Missing legacy text must not take a unique saved line later in this cycle.
+    const reserved = new Set();
+    let slots = (remaining.length || WINNER_COMMENTS.length) - 1;
+    for (let future = index + 1; future < entries.length && slots > 0; future++) {
+      if (custom(entries[future].winner)) continue;
+      reserved.add(entries[future].winner.comment); slots--;
+    }
+    take(room, winner, tiedComments, false, reserved);
+  }
+  return {
+    project(room) {
+      if (!room.winners?.length) return room;
+      return { ...room, winners: room.winners.map(winner => ({ ...winner,
+        comment: comments.get(key(room, winner)) ?? winnerComment(room, winner) })) };
+    },
+    assign(room) {
+      const start = nextDraw, tiedComments = new Set();
+      return { winners: room.winners.map(winner => ({ ...winner, comment: take(room, winner, tiedComments, true) })),
+        winnerCommentCycle: { version: 1, firstDraw: start } };
+    },
+  };
+}
+
+module.exports = { WINNER_COMMENTS, winnerComment, createWinnerCommentCycle };

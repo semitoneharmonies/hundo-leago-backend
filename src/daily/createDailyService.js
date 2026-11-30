@@ -25,7 +25,7 @@ function dateAfter(date, offset) {
 }
 
 function createDailyService({ filename, clock = Date.now, feed = createHundoDailyFeed({ nowMs: clock }),
-  openStore = createDailyStore, push, subscriptions, notify, notificationInbox, publishChatChange = () => {}, backgroundEnabled = false, logger, liveStatistics = null, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map() } = {}) {
+  openStore = createDailyStore, push, subscriptions, notify, notificationInbox, publishChatChange = () => {}, backgroundEnabled = false, logger, liveStatistics = null, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map(), firstWinAnnouncementAt = () => null } = {}) {
   const liveDisplay = liveStatistics ? createDailyLiveDisplay({ liveStatistics }) : null;
   let store, timer, maintenance, notificationDelivery, pushDelivery, stopped = false;
   let nextScoring = 0;
@@ -35,7 +35,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
 
   function existing() {
     if (!store && !stopped && filename !== ":memory:" && existsSync(filename)) {
-      store = openStore({ filename, clock, existingOnly: true, recordAggregateMetrics, roomCreatedRecipients, usernames });
+      store = openStore({ filename, clock, existingOnly: true, recordAggregateMetrics, roomCreatedRecipients, usernames, firstWinAnnouncementAt });
     }
     return store;
   }
@@ -46,7 +46,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
   }
   function writable() {
     if (stopped) fail(503, "DAILY_UNAVAILABLE", "Hundo Daily is restarting.");
-    if (!store) store = openStore({ filename, clock, recordAggregateMetrics, roomCreatedRecipients, usernames });
+    if (!store) store = openStore({ filename, clock, recordAggregateMetrics, roomCreatedRecipients, usernames, firstWinAnnouncementAt });
     startTimer();
     return store;
   }

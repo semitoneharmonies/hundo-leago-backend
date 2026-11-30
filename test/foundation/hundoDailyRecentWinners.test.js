@@ -6,19 +6,19 @@ const fs = require("node:fs"), path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { createDailyStore } = require("../../src/daily/createDailyStore");
 const { createDailyService } = require("../../src/daily/createDailyService");
-const { WINNER_COMMENTS, winnerComment } = require("../../src/daily/dailyWinnerComments");
+const { WINNER_COMMENTS, createWinnerCommentCycle } = require("../../src/daily/dailyWinnerComments");
 
 const minute = 60_000, day = 86_400_000, start = Date.parse("2026-11-29T20:30:00Z");
 const host = { id: "host", name: "Host" }, guest = { id: "guest", name: "Guest" };
 const slate = { date: "2026-11-29", firstGameAt: start + 30 * minute,
   players: [{ id: "1", name: "Skater", position: "F", team: "VAN", opponent: "SEA" }] };
 
-function fixture(t, roomNames = ["Tie"], finalize = true) {
+function fixture(t, roomNames = ["Tie"], finalize = true, extraOptions = {}) {
   const directory = fs.mkdtempSync(path.join(__dirname, ".daily-recent-"));
   const filename = path.join(directory, "daily.sqlite");
   let now = start - 60 * minute;
   const names = new Map([[host.id, host.name], [guest.id, guest.name]]);
-  const options = { filename, clock: () => now, usernames: () => names };
+  const options = { filename, clock: () => now, usernames: () => names, ...extraOptions };
   let store = createDailyStore(options);
   const rooms = roomNames.map(name => {
     const room = store.createRoom({ actor: host, name, capacity: 2, slate, scheduledStartsAt: start });
@@ -82,8 +82,8 @@ test("failed finalization rolls back winner comments with the rest of the room r
 
 test("legacy winner comments are deterministic across names and restarts without backfilling saved results", t => {
   const f = fixture(t), roomId = f.rooms[0].id;
-  f.edit(roomId, room => { for (const winner of room.winners) delete winner.comment; });
-  const legacy = f.info(roomId), expected = legacy.winners.map(winner => winnerComment(legacy, winner));
+  f.edit(roomId, room => { delete room.winnerCommentCycle; for (const winner of room.winners) delete winner.comment; });
+  const legacy = f.info(roomId), expected = createWinnerCommentCycle([legacy]).project(legacy).winners.map(winner => winner.comment);
   const before = f.db.prepare("SELECT * FROM rooms").all();
   const version = f.db.prepare("PRAGMA data_version").get().data_version;
   const read = () => {
@@ -96,6 +96,33 @@ test("legacy winner comments are deterministic across names and restarts without
   assert.equal(f.db.prepare("PRAGMA data_version").get().data_version, version);
   f.edit(roomId, room => { room.winners[0].comment = "A previously saved exact comment."; });
   assert.equal(f.store.getHistoryRoom({ actor: host, roomId }).winners[0].comment, "A previously saved exact comment.");
+});
+
+test("earlier verified win announcements bound banner expiry without changing final results or history", t => {
+  const announced = new Map(), seenRooms = [];
+  const f = fixture(t, ["Expired", "Inside", "No receipt", "Future", "Invalid", "Negative", "Later"], true, {
+    firstWinAnnouncementAt(room) { seenRooms.push(room); return announced.get(room.id) ?? null; },
+  });
+  const finishedAt = f.now(); f.at(finishedAt + 2 * 60 * minute);
+  announced.set(f.rooms[0].id, f.now() - day); // Exact 24-hour boundary is excluded.
+  announced.set(f.rooms[1].id, f.now() - day + 1);
+  announced.set(f.rooms[3].id, f.now() + 1);
+  announced.set(f.rooms[4].id, String(finishedAt));
+  announced.set(f.rooms[5].id, -1);
+  announced.set(f.rooms[6].id, finishedAt + minute);
+  const before = f.db.prepare("SELECT * FROM rooms ORDER BY id").all();
+  const result = f.store.listRecentWinners({ actor: host });
+  assert.equal(result.rooms.length, 6); assert.ok(!result.rooms.some(room => room.id === f.rooms[0].id));
+  assert.equal(result.rooms.find(room => room.id === f.rooms[1].id).expiresAt, new Date(f.now() + 1).toISOString());
+  for (const room of result.rooms.filter(room => room.id !== f.rooms[1].id)) {
+    assert.equal(room.expiresAt, new Date(finishedAt + day).toISOString(), "Invalid/later receipts cannot extend a banner");
+  }
+  assert.ok(seenRooms.every(room => room.winners.length === 2 && room.finishedAt === finishedAt));
+  assert.ok(result.rooms.every(room => room.finishedAt === new Date(finishedAt).toISOString()));
+  assert.equal(f.store.listHistory({ actor: host }).totalRooms, 7);
+  assert.deepEqual(f.db.prepare("SELECT * FROM rooms ORDER BY id").all(), before);
+  f.at(f.now() + 1);
+  assert.ok(!f.store.listRecentWinners({ actor: host }).rooms.some(room => room.id === f.rooms[1].id));
 });
 
 test("recent winners use exactly the past 24 hours of completion, independent of slate date and closure", t => {

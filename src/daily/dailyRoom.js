@@ -2,7 +2,7 @@
 
 const { scoringCategories, playerScoringDetails, teamScoringDetails } = require("./dailyScoring");
 const { CLASSIC_VERSION, capBonusRatePercent, dailyTeamScore } = require("./dailyTeamScore");
-const { pickWinnerComment, winnerComment } = require("./dailyWinnerComments");
+const { winnerComment } = require("./dailyWinnerComments");
 
 const MINUTE = 60_000;
 const MINUTE_FLOOR_VERSION = "minute-floor-v1";
@@ -223,7 +223,7 @@ function scoreRoom(room, pointsByPlayerId, final, voided, now) {
     let highest = -Infinity;
     for (const points of scores.values()) highest = Math.max(highest, points);
     room.winners = room.members.filter(({ id }) => scores.get(id) === highest)
-      .map(({ id, name }) => ({ id, name, points: highest, comment: pickWinnerComment() }));
+      .map(({ id, name }) => ({ id, name, points: highest }));
     room.finished = true;
     room.finishedAt = now;
   }

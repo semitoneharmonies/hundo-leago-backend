@@ -3819,6 +3819,7 @@ function createTargetRuntime({
       return new Map(userIds.flatMap(id => { const row = read.get(id); return row ? [[id, row.display_name]] : []; }));
     },
     notificationInbox: require("../daily/createDailyNotificationInbox").createDailyNotificationInbox({ database, clock: () => securityFoundations.clock.nowMs() }),
+    firstWinAnnouncementAt: require("../daily/createDailyWinAnnouncementReader").createDailyWinAnnouncementReader({ database, clock: () => securityFoundations.clock.nowMs() }),
     publishChatChange: require("../daily/dailyChat").createDailyChatPublisher({
       getIo: () => targetApplication?.get("io"),
       authorizeHandshake: handshake => socketAuthorization.authorizeHandshake(handshake),

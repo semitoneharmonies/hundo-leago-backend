@@ -9,11 +9,12 @@ const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences, dailyNotices } = re
 const { chatText, spectatorChatSetting, requireChatAccess, chatView } = require("./dailyChat");
 const { CAP_SAVINGS_VERSION, CLASSIC_VERSION, validateCapSavingsBonus } = require("./dailyTeamScore");
 const history = require("./dailyHistory");
+const { createWinnerCommentCycle } = require("./dailyWinnerComments");
 
 const DAILY_DATABASE_ID = 1212433457;
 const MEMBER_PHASES = new Set(["waiting", "auction"]);
 
-function createDailyStore({ filename, clock = Date.now, existingOnly = false, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map() } = {}) {
+function createDailyStore({ filename, clock = Date.now, existingOnly = false, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map(), firstWinAnnouncementAt = () => null } = {}) {
   const { DatabaseSync } = require("node:sqlite");
   if (!filename) throw new TypeError("Daily needs its own SQLite filename.");
   if (existingOnly) {
@@ -156,7 +157,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     });
   }
   function presentRoom(room, slate, actor, now) {
-    const view = roomView(room, slate, actor, now);
+    const view = roomView(room.winners?.length ? winnerComments().project(room) : room, slate, actor, now);
     view.members = view.members.map(member => ({ ...member, dailyAppearance: appearance(member.id) }));
     return view;
   }
@@ -215,6 +216,15 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function getRoom(input) { return readRoomForDisplay(input).room; }
   const completedWhere = "json_extract(info,'$.finished')=1 AND COALESCE(json_extract(info,'$.void'),0)<>1";
   const completedOrder = "json_extract(info,'$.finishedAt') DESC,date DESC,id DESC";
+  function winnerComments() {
+    // All completed rooms participate, including archived and practice rooms.
+    // This query also runs under updateScores' write lock before allocating draws.
+    const rows = db.prepare(`SELECT id,date,json_extract(info,'$.finishedAt') AS finishedAt,
+      json_extract(info,'$.winners') AS winners,json_extract(info,'$.winnerCommentCycle') AS cycle
+      FROM rooms WHERE ${completedWhere}`).all();
+    return createWinnerCommentCycle(rows.map(row => ({ id: row.id, date: row.date, finishedAt: row.finishedAt,
+      winners: JSON.parse(row.winners || "[]"), winnerCommentCycle: row.cycle ? JSON.parse(row.cycle) : null })));
+  }
   function namesFor(rooms) {
     return usernames([...new Set(rooms.flatMap(room => room.members.map(member => member.id)))]);
   }
@@ -231,15 +241,15 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     const totalRooms = db.prepare(`SELECT count(*) AS n FROM rooms WHERE ${completedWhere}`).get().n;
     const rooms = db.prepare(`SELECT info FROM rooms WHERE ${completedWhere} ORDER BY ${completedOrder} LIMIT ? OFFSET ?`)
       .all(limit, offset).map(row => JSON.parse(row.info));
-    const names = namesFor(rooms);
-    return { rooms: rooms.map(room => history.historySummary(room, names)), totalRooms,
+    const names = namesFor(rooms), comments = winnerComments();
+    return { rooms: rooms.map(room => history.historySummary(comments.project(room), names)), totalRooms,
       nextOffset: offset + rooms.length < totalRooms ? offset + rooms.length : null };
   }
   function getHistoryRoom({ actor, roomId }) {
     requireActor(actor);
     const row = db.prepare(`SELECT * FROM rooms WHERE id=? AND ${completedWhere}`).get(roomId);
     if (!row) reject(404, "DAILY_HISTORY_NOT_FOUND", "This completed room could not be found.");
-    const room = fromRow(row);
+    const room = winnerComments().project(fromRow(row));
     const view = history.historyRoom(room, getSlate(row), namesFor([room]), clock());
     view.members = view.members.map(member => ({ ...member, dailyAppearance: appearance(member.id) }));
     return view;
@@ -251,10 +261,15 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       AND json_type(info,'$.finishedAt')='integer'
       AND json_extract(info,'$.finishedAt')>? AND json_extract(info,'$.finishedAt')<=?
       ORDER BY ${completedOrder}`).all(now - day, now).map(row => JSON.parse(row.info));
-    const names = namesFor(rooms);
-    return { rooms: rooms.map(room => {
-      const { id, name, mode, finishedAt, archived, winners } = history.historySummary(room, names);
-      return { id, name, mode, finishedAt, expiresAt: new Date(room.finishedAt + day).toISOString(), archived, winners };
+    const names = namesFor(rooms), comments = winnerComments();
+    return { rooms: rooms.flatMap(room => {
+      const announcedAt = firstWinAnnouncementAt(room);
+      const startsAt = Number.isSafeInteger(announcedAt) && announcedAt >= 0 && announcedAt <= now
+        ? Math.min(room.finishedAt, announcedAt) : room.finishedAt;
+      const expiresAt = startsAt + day;
+      if (expiresAt <= now) return [];
+      const { id, name, mode, finishedAt, archived, winners } = history.historySummary(comments.project(room), names);
+      return [{ id, name, mode, finishedAt, expiresAt: new Date(expiresAt).toISOString(), archived, winners }];
     }) };
   }
   function canReadChat(roomId, userId) {
@@ -537,6 +552,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       if (phase(room, clock()) !== "locked") return;
       const details = voided && final ? null : validatedScoringDetails(room, getSlate(row), playerStatsById, pointsByPlayerId, final === true);
       scoreRoom(room, pointsByPlayerId, final === true, voided === true, clock());
+      if (room.finished) Object.assign(room, winnerComments().assign(room));
       if (details) room.scoringDetails = details;
       save(row, room);
     });
@@ -616,7 +632,10 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   return {
     getLeaderboard, listHistory, getHistoryRoom, listRecentWinners,
     captureAnalyticsStarts, getNotificationSettings, updateNotificationSettings, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
-    listRooms: ({ actor } = {}) => visibleRows.all().map(row => summary(fromRow(row), actor, clock())),
+    listRooms: ({ actor } = {}) => {
+      const comments = winnerComments();
+      return visibleRows.all().map(row => summary(comments.project(fromRow(row)), actor, clock()));
+    },
     getRoom, readRoomForDisplay, getRoomDate, replayCreate, createRoom, joinRoom, bid, closeRoom, listScoringRooms, listStatsHydrationRooms, updateScores,
     getProfile, updateProfile, getChat, postChat, reactToChat, canReadChat, listDueNotifications, markNotificationSent,
     listReminders: ({ actor }) => actor?.id ? reminders(actor.id, false) : [],

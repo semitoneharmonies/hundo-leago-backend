@@ -1392,6 +1392,20 @@ test("Hundo Daily winner retries retain the first inbox timestamps after refinal
   assert.deepEqual({ ...read(), info: retryRow.info }, { ...retryRow }, "Other room columns remain unchanged");
   await runtime.daily.runMaintenance();
   assert.deepEqual(JSON.parse(read().info), acknowledged, "Repeated maintenance does not duplicate receipts");
+  const afterAcknowledgement = read();
+  const day = 24 * 60 * 60_000;
+  assert.equal(Date.parse(runtime.daily.recentWinners({ actor }).rooms[0].expiresAt), win.created_at_ms + day,
+    "The first matching inbox win determines banner expiry after sidecar refinalization");
+  const retryAt = now;
+  now = win.created_at_ms + day;
+  assert.deepEqual(runtime.daily.recentWinners({ actor }), { rooms: [] },
+    "An expired original win cannot reappear for the later sidecar timestamp");
+  assert.equal(runtime.daily.history({ actor }).rooms[0].finishedAt, new Date(retryInfo.finishedAt).toISOString(),
+    "Expiry projection does not rewrite saved history timestamps");
+  assert.deepEqual(read(), afterAcknowledgement, "Winner and history reads preserve every room column");
+  assert.deepEqual(database.prepare("SELECT * FROM notifications ORDER BY id").all(), inboxBefore,
+    "Winner expiry does not change original notification rows");
+  now = retryAt;
   runtime.close();
   const conflictInfo = { ...retryInfo, winners: retryInfo.winners.map(winner => ({ ...winner, points: winner.points + 1 })) };
   dailyDb.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(conflictInfo), room.id);

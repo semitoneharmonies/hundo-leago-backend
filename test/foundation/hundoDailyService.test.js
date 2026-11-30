@@ -10,6 +10,24 @@ const players = [{ id: "12", name: "Test Player", team: "VAN", position: "LW", o
 const slate = { date: "2026-11-16", firstGameAt: puckDrop, games: [], players };
 const input = { name: "Daily Test", capacity: 4, slateDate: slate.date };
 
+test("newly opened Daily stores use original win evidence for read-only banner expiry", async t => {
+  let now = puckDrop - 45 * minute;
+  const firstAnnouncement = puckDrop + minute;
+  const daily = createDailyService({ filename: ":memory:", clock: () => now,
+    firstWinAnnouncementAt: () => firstAnnouncement,
+    feed: { getSchedule: async () => slate, getSlate: async () => slate,
+      getScores: async () => ({ final: true, pointsByPlayerId: {} }) } });
+  t.after(() => daily.close());
+  const { room } = await daily.create({ actor: host, input });
+  now = puckDrop + 60 * minute;
+  await daily.runMaintenance();
+  const saved = daily.historyRoom({ actor: host, roomId: room.id });
+  assert.equal(Date.parse(daily.recentWinners({ actor: host }).rooms[0].expiresAt), firstAnnouncement + 86_400_000);
+  now = firstAnnouncement + 86_400_000;
+  assert.deepEqual(daily.recentWinners({ actor: host }), { rooms: [] });
+  assert.deepEqual(daily.historyRoom({ actor: host, roomId: room.id }), saved);
+});
+
 test("today and tomorrow each create a room with its own Vancouver slate, reminder and auction deadline", async t => {
   let now = puckDrop - 45 * minute;
   const tomorrow = { ...slate, date: "2026-11-17", firstGameAt: Date.parse("2026-11-18T02:00:00Z"),
