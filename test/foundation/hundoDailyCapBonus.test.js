@@ -83,6 +83,7 @@ test("room rule survives restart and creation retries cannot upgrade old rooms o
   const db = new DatabaseSync(filename);
   const oldInfo = JSON.parse(db.prepare("SELECT info FROM rooms WHERE id=?").get(old.id).info);
   delete oldInfo.scoringVersion; // A fixture made to match a room persisted before this release.
+  delete oldInfo.capBonusBasisPoints;
   db.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(oldInfo), old.id);
   const legacyBefore = db.prepare("SELECT * FROM rooms WHERE id=?").get(old.id);
   db.close();

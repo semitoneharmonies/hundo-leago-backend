@@ -1,13 +1,13 @@
 "use strict";
 
 const { createHash, randomUUID } = require("node:crypto");
-const { MINUTE, MINUTE_FLOOR_VERSION, ROSTER_SIZE, auctionStart, auctionEnd, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom } = require("./dailyRoom");
+const { MINUTE, MINUTE_FLOOR_VERSION, auctionStart, auctionEnd, earlyClosureAt, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom } = require("./dailyRoom");
 const { validatedScoringDetails } = require("./dailyScoring");
-const { validateAuctionStart } = require("./dailySchedule");
+const { validateAuctionStart, validateAuctionFormat, auctionRules, eligibleGames, SLATE_SELECTION_VERSION } = require("./dailySchedule");
 const { validateDailyAppearance } = require("./dailyProfile");
 const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences, dailyNotices } = require("./dailyNotifications");
 const { chatText, spectatorChatSetting, requireChatAccess, chatView } = require("./dailyChat");
-const { CAP_SAVINGS_VERSION, CLASSIC_VERSION, validateCapSavingsBonus } = require("./dailyTeamScore");
+const { CAP_SAVINGS_VERSION, CLASSIC_VERSION, capBonusBasisPoints, capBonusRatePercent } = require("./dailyTeamScore");
 const history = require("./dailyHistory");
 const { createWinnerCommentCycle } = require("./dailyWinnerComments");
 
@@ -185,8 +185,14 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return Object.assign(JSON.parse(row.info), JSON.parse(row.play));
   }
   function save(row, room) {
+    const before = fromRow(row);
+    // Capture a derived close only as part of an existing authorized write, before
+    // finalization/closure flags make this an immutable historical result.
+    if (!before.finished && !before.closed && !before.void && !Number.isSafeInteger(room.earlyClosureAt)) {
+      const at = earlyClosureAt(before, clock());
+      if (at !== null && at < auctionEnd(before)) room.earlyClosureAt = at;
+    }
     if (room.analytics?.version === 1 && !room.analytics.started) {
-      const before = fromRow(row);
       captureRoomAnalytics(before, clock(), true);
       if (before.analytics?.started) room.analytics.started = true;
     }
@@ -357,10 +363,11 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       reject(400, "DAILY_REQUEST_ID", "Use a valid request identifier.");
     }
   }
-  function replayCreate({ actor, name, capacity, requestId, slateDate, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus }) {
+  function replayCreate({ actor, name, capacity, requestId, slateDate, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus, auctionFormat = "standard", capBonusRatePercent: requestedRate }) {
     checkSetup(actor, name, capacity, requestId);
     spectatorChatSetting(allowSpectatorChat);
-    validateCapSavingsBonus(capSavingsBonus);
+    const rate = capBonusBasisPoints(requestedRate, capSavingsBonus);
+    validateAuctionFormat(auctionFormat);
     if (mode !== "scheduled" && mode !== "practice") reject(400, "DAILY_ROOM_MODE", "Choose a scheduled or practice room.");
     if (requestId == null) return null;
     const row = priorCreate.get(actor.id, requestId);
@@ -368,6 +375,8 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     const info = JSON.parse(row.info);
     if (info.name !== name.trim() || info.capacity !== capacity ||
         (info.mode ?? "scheduled") !== mode || (info.allowSpectatorChat === true) !== allowSpectatorChat ||
+        (info.auctionFormat ?? "standard") !== auctionFormat ||
+        ((requestedRate !== undefined || info.capBonusBasisPoints !== undefined) && capBonusRatePercent(info) !== rate / 100) ||
         (capSavingsBonus !== undefined && (info.scoringVersion === CAP_SAVINGS_VERSION) !== capSavingsBonus) ||
         (slateDate && info.date !== slateDate) ||
         (info.requestedAuctionStartsAt ?? info.scheduledStartsAt) !== scheduledStartsAt) {
@@ -376,20 +385,34 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return presentRoom(fromRow(row), getSlate(row), actor, clock());
   }
   function createRoom(input) {
-    const { actor, name, capacity, slate, requestId, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus } = input;
+    const { actor, name, capacity, slate, requestId, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus,
+      auctionFormat = "standard", capBonusRatePercent: requestedRate } = input;
     return transaction(() => {
       const replay = replayCreate(input);
       if (replay) return replay;
       const slateId = persistSlate(slate);
       const now = clock();
+      if (mode === "scheduled" && slate.selectionVersion === SLATE_SELECTION_VERSION) {
+        const expectedClose = scheduledStartsAt === undefined ? slate.firstGameAt : scheduledStartsAt + auctionRules({ auctionFormat }).minutes * MINUTE;
+        if (slate.eligibleAfterMs !== expectedClose || !slate.games?.length ||
+            eligibleGames(slate, expectedClose, now).length !== slate.games.length ||
+            JSON.stringify(slate.selectedGameIds) !== JSON.stringify(slate.games.map(game => game.id)) ||
+            new Set(slate.selectedGameIds).size !== slate.selectedGameIds.length ||
+            slate.players.some(player => !player.gameIds?.length || player.gameIds.some(id => !slate.selectedGameIds.includes(id)))) {
+          reject(409, "DAILY_SLATE_CHANGED", "The eligible NHL games changed. Refresh the room options.");
+        }
+      }
       if (mode === "practice" && scheduledStartsAt !== undefined) reject(400, "DAILY_START_INVALID", "Practice auctions start immediately.");
-      if (mode === "scheduled") validateAuctionStart(scheduledStartsAt, slate, now);
+      if (mode === "scheduled") validateAuctionStart(scheduledStartsAt, slate, now, auctionFormat);
       if (mode === "scheduled" && now >= slate.firstGameAt) reject(409, "DAILY_ROOM_LOCKED", "The first game has already started.");
       const member = { id: actor.id, name: actor.name };
+      const rate = capBonusBasisPoints(requestedRate, capSavingsBonus);
       const info = { id: randomUUID(), name: name.trim(), capacity, commissionerId: actor.id, date: slate.date,
         biddingVersion: MINUTE_FLOOR_VERSION,
-        scoringVersion: capSavingsBonus === false ? CLASSIC_VERSION : CAP_SAVINGS_VERSION, allowSpectatorChat,
-        mode, firstGameAt: slate.firstGameAt, ...(mode === "practice" ? { practiceEndsAt: now + 30 * MINUTE } : {}),
+        scoringVersion: rate === 0 ? CLASSIC_VERSION : CAP_SAVINGS_VERSION, capBonusBasisPoints: rate, allowSpectatorChat, auctionFormat,
+        mode, firstGameAt: slate.firstGameAt, ...(mode === "practice" ? { practiceEndsAt: now + auctionRules({ auctionFormat }).minutes * MINUTE } : {}),
+        ...(mode === "scheduled" && slate.selectionVersion === SLATE_SELECTION_VERSION ?
+          { slateSelectionVersion: SLATE_SELECTION_VERSION, plannedAuctionEndsAt: slate.eligibleAfterMs } : {}),
         ...(scheduledStartsAt === undefined ? {} : { scheduledStartsAt, requestedAuctionStartsAt: scheduledStartsAt }),
         members: [member], winners: [], closed: false, finished: false, void: false,
         createdAtMs: now,
@@ -432,27 +455,19 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   // Reminder delivery acknowledgements are distinct from the member's visible in-app reminder.
   function reminders(userId, onlyUnsent) {
     const now = clock();
-    const rows = db.prepare(`SELECT r.id AS roomId, json_extract(r.info,'$.name') AS roomName,
-        json_extract(m.value,'$.id') AS userId, r.first_game_at-? AS startsAt
-      FROM rooms r JOIN json_each(r.info,'$.members') m
-      LEFT JOIN sent_reminders s ON s.room_id=r.id AND s.user_id=json_extract(m.value,'$.id') AND s.starts_at=r.first_game_at-?
-      WHERE r.closed=0 AND r.ended=0 AND r.first_game_at>? AND r.first_game_at<=?
-        AND json_extract(r.info,'$.mode') IS NOT 'practice'
-        AND (? IS NULL OR json_extract(m.value,'$.id')=?) AND (?=0 OR s.room_id IS NULL)`)
-      .all(30 * MINUTE, 30 * MINUTE, now + 30 * MINUTE, now + 40 * MINUTE, userId, userId, Number(onlyUnsent));
-    return rows.map(({ startsAt, roomId, roomName, userId: memberId }) => ({
-      id: roomId + ":" + startsAt + ":" + memberId, roomId, roomName, userId: memberId,
-      auctionStartsAt: new Date(startsAt).toISOString(),
-    }));
+    return db.prepare("SELECT * FROM rooms WHERE closed=0 AND ended=0 AND first_game_at>?").all(now).flatMap(row => {
+      const room = fromRow(row), startsAt = auctionStart(room);
+      if (room.mode === "practice" || startsAt <= now || startsAt > now + 10 * MINUTE) return [];
+      return room.members.filter(member => (!userId || member.id === userId) && (!onlyUnsent ||
+        !db.prepare("SELECT 1 FROM sent_reminders WHERE room_id=? AND user_id=? AND starts_at=?").get(room.id, member.id, startsAt)))
+        .map(member => ({ id: room.id + ":" + startsAt + ":" + member.id, roomId: room.id, roomName: room.name,
+          userId: member.id, auctionStartsAt: new Date(startsAt).toISOString() }));
+    });
   }
   function markReminderSent({ roomId, userId, auctionStartsAt }) {
-    const now = clock();
-    const scheduled = auctionStartsAt ? Date.parse(auctionStartsAt) : null;
-    db.prepare(`INSERT OR IGNORE INTO sent_reminders(room_id,user_id,starts_at)
-      SELECT id,?,first_game_at-? FROM rooms WHERE id=? AND closed=0 AND ended=0
-        AND json_extract(info,'$.mode') IS NOT 'practice'
-        AND first_game_at>? AND first_game_at<=? AND (? IS NULL OR first_game_at-?=?)`)
-      .run(userId, 30 * MINUTE, roomId, now + 30 * MINUTE, now + 40 * MINUTE, scheduled, 30 * MINUTE, scheduled);
+    const due = reminders(userId, true).find(item => item.roomId === roomId && (!auctionStartsAt || item.auctionStartsAt === auctionStartsAt));
+    if (due) db.prepare("INSERT OR IGNORE INTO sent_reminders(room_id,user_id,starts_at) VALUES(?,?,?)")
+      .run(roomId, userId, Date.parse(due.auctionStartsAt));
   }
 
   function allDueNotices() {
@@ -522,7 +537,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function listScoringRooms() {
     const now = clock();
     const rows = db.prepare(`SELECT * FROM rooms WHERE closed=0 AND ended=0 AND
-      (first_game_at<=? OR json_array_length(play,'$.lots')=?*json_array_length(info,'$.members'))`).all(now, ROSTER_SIZE)
+      (first_game_at<=? OR json_array_length(play,'$.lots')>0)`).all(now)
       .filter(row => phase(fromRow(row), now) === "locked");
     const slates = new Map();
     return rows.map((row) => {
@@ -559,7 +574,32 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   }
   function listWaitingDates() {
     return db.prepare(`SELECT DISTINCT date FROM rooms WHERE closed=0 AND ended=0 AND first_game_at>?
-      AND json_extract(info,'$.mode') IS NOT 'practice' AND json_array_length(play,'$.lots')=0`).all(clock()).map((row) => row.date);
+      AND json_extract(info,'$.mode') IS NOT 'practice' AND json_extract(info,'$.slateSelectionVersion') IS NULL
+      AND json_array_length(play,'$.lots')=0`).all(clock()).map((row) => row.date);
+  }
+  function listWaitingRoomSlates() {
+    return db.prepare(`SELECT * FROM rooms WHERE closed=0 AND ended=0 AND first_game_at>?
+      AND json_extract(info,'$.slateSelectionVersion')=? AND json_array_length(play,'$.lots')=0`)
+      .all(clock(), SLATE_SELECTION_VERSION).map(row => ({ id: row.id, date: row.date, slate: getSlate(row) }));
+  }
+  function refreshRoomSlate(roomId, slate) {
+    return transaction(() => {
+      const row = findRoom(roomId), room = fromRow(row), prior = getSlate(row);
+      if (room.closed || room.finished || room.void || clock() >= auctionEnd(room) || room.lots.length ||
+          room.slateSelectionVersion !== SLATE_SELECTION_VERSION) return;
+      if (!slate) { room.void = true; room.voidAt = clock(); }
+      else {
+        if (slate.selectionVersion !== SLATE_SELECTION_VERSION || slate.date !== room.date ||
+            slate.eligibleAfterMs !== prior.eligibleAfterMs ||
+            JSON.stringify(slate.selectedGameIds) !== JSON.stringify(prior.selectedGameIds) ||
+            slate.games.some(game => !prior.selectedGameIds.includes(game.id) || prior.disqualifiedGameIds.includes(game.id))) {
+          throw new TypeError("A refreshed Daily slate must preserve the room's selected games.");
+        }
+        db.prepare("UPDATE rooms SET slate_id=? WHERE id=?").run(persistSlate(slate), room.id);
+        room.firstGameAt = slate.firstGameAt;
+      }
+      save(row, room);
+    });
   }
   function listBiddingDates() {
     return db.prepare(`SELECT DISTINCT date FROM rooms WHERE closed=0 AND ended=0 AND first_game_at>?
@@ -593,17 +633,44 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     });
   }
   function syncBiddingSchedule(date, schedule) {
-    const firstGameAt = revisedTime(date, schedule);
+    revisedTime(date, schedule);
     const rows = db.prepare(`SELECT id FROM rooms WHERE date=? AND closed=0 AND ended=0 AND first_game_at>?
-      AND json_extract(info,'$.firstGameAt') IS NOT ? AND json_extract(info,'$.mode') IS NOT 'practice'
-      AND json_array_length(play,'$.lots')>0`).all(date, clock(), firstGameAt);
-    for (const row of rows) applyRevisedTime(row.id, firstGameAt);
+      AND json_extract(info,'$.mode') IS NOT 'practice'
+      AND json_array_length(play,'$.lots')>0`).all(date, clock());
+    for (const row of rows) syncRoomSchedule(row.id, schedule);
+  }
+  function syncFrozenSchedule(roomId, schedule) {
+    return transaction(() => {
+      const row = findRoom(roomId), room = fromRow(row), slate = getSlate(row), now = clock();
+      if (room.closed || room.finished || room.void || phase(room, now) === "locked") return;
+      const current = new Map((schedule?.games || []).map(game => [game.id, game]));
+      const disqualified = new Set(slate.disqualifiedGameIds || []);
+      for (const id of slate.selectedGameIds) {
+        const game = current.get(id);
+        if (!game || game.excluded || !Number.isSafeInteger(game.startsAtMs) || game.startsAtMs < slate.eligibleAfterMs ||
+            !["FUT", "PRE"].includes(game.gameState)) disqualified.add(id);
+      }
+      const games = slate.games.map(game => ({ ...(current.get(game.id) || game), excluded: disqualified.has(game.id) }));
+      const available = games.filter(game => !game.excluded);
+      const players = slate.players.map(player => ({ ...player,
+        ineligible: !available.some(game => player.gameIds?.includes(game.id)) }));
+      const revised = { ...slate, games, players, disqualifiedGameIds: [...disqualified].sort() };
+      db.prepare("UPDATE rooms SET slate_id=? WHERE id=?").run(persistSlate(revised), room.id);
+      if (available.length) room.firstGameAt = Math.min(...available.map(game => game.startsAtMs));
+      else { room.void = true; room.voidAt = now; }
+      save(row, room);
+    });
   }
   function syncRoomSchedule(roomId, schedule) {
     const row = db.prepare(`SELECT date,first_game_at,closed,ended,json_extract(info,'$.mode') AS mode,
-      json_extract(info,'$.firstGameAt') AS official_first_game_at FROM rooms WHERE id=?`).get(roomId);
+      json_extract(info,'$.firstGameAt') AS official_first_game_at,
+      json_extract(info,'$.slateSelectionVersion') AS selection_version FROM rooms WHERE id=?`).get(roomId);
     if (!row) reject(404, "DAILY_ROOM_NOT_FOUND", "This room could not be found.");
     if (row.mode === "practice") return;
+    if (row.selection_version === SLATE_SELECTION_VERSION) {
+      revisedTime(row.date, schedule);
+      return syncFrozenSchedule(roomId, schedule);
+    }
     const firstGameAt = revisedTime(row.date, schedule);
     if (!row.closed && !row.ended && row.first_game_at > clock() && firstGameAt !== row.official_first_game_at) {
       applyRevisedTime(roomId, firstGameAt);
@@ -613,6 +680,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return transaction(() => {
       const rows = db.prepare(`SELECT * FROM rooms WHERE closed=0 AND ended=0 AND date=?
         AND first_game_at>? AND json_extract(info,'$.mode') IS NOT 'practice'
+        AND json_extract(info,'$.slateSelectionVersion') IS NULL
         AND json_array_length(play,'$.lots')=0`).all(date, clock());
       if (!rows.length) return;
       const slateId = slate ? persistSlate(slate) : null;
@@ -640,7 +708,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     getProfile, updateProfile, getChat, postChat, reactToChat, canReadChat, listDueNotifications, markNotificationSent,
     listReminders: ({ actor }) => actor?.id ? reminders(actor.id, false) : [],
     listDueReminders: () => reminders(null, true), markReminderSent,
-    listWaitingDates, listBiddingDates, syncRoomSchedule, syncBiddingSchedule, refreshWaitingSlate: (slate) => changeWaiting(slate.date, slate),
+    listWaitingDates, listWaitingRoomSlates, refreshRoomSlate, listBiddingDates, syncRoomSchedule, syncBiddingSchedule, refreshWaitingSlate: (slate) => changeWaiting(slate.date, slate),
     voidWaitingDate: (date) => changeWaiting(date, null), close: () => { if (db.isOpen) db.close(); },
   };
 }

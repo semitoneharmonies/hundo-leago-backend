@@ -3841,17 +3841,17 @@ function createTargetRuntime({
     },
     notify(notice) {
       if (notice.type === "daily_room_created" && !database.prepare("SELECT 1 FROM users WHERE id=? AND status='active'").get(notice.userId)) return;
-      // A win keeps its identity if the same result is finalized again. Preserve
-      // the first inbox timestamps; the writer still rejects any other changed content.
-      const priorWin = notice.type === "daily_room_won" ? database.prepare(`SELECT created_at_ms,delivered_at_ms
+      // A repeated win or newly derived early auction end keeps its event identity.
+      // Preserve the first inbox timestamps; every other field still must match.
+      const priorEvent = ["daily_room_won", "daily_auction_ended"].includes(notice.type) ? database.prepare(`SELECT created_at_ms,delivered_at_ms
         FROM notifications WHERE user_id=? AND event_type=? AND deduplication_key=?`)
         .get(notice.userId, notice.type, notice.id) : null;
       repositories.notificationWriter.insert({
         id: require("node:crypto").randomUUID(), userId: notice.userId, leagueId: null,
         eventType: notice.type, messageDataJson: JSON.stringify(notice.messageData),
         relatedFeature: "daily", relatedRecordId: notice.roomId, deliveryStatus: "delivered",
-        createdAtMs: priorWin ? priorWin.created_at_ms : notice.createdAtMs,
-        deliveredAtMs: priorWin ? priorWin.delivered_at_ms : notice.createdAtMs, deduplicationKey: notice.id,
+        createdAtMs: priorEvent ? priorEvent.created_at_ms : notice.createdAtMs,
+        deliveredAtMs: priorEvent ? priorEvent.delivered_at_ms : notice.createdAtMs, deduplicationKey: notice.id,
       });
     },
   });

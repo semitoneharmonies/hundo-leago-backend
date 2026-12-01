@@ -1420,6 +1420,66 @@ test("Hundo Daily winner retries retain the first inbox timestamps after refinal
   }
 });
 
+test("Hundo Daily end retries preserve the original inbox after an earlier cap close and reject changed content", async t => {
+  const database = createDatabase(t);
+  let now = NOW_MS;
+  const startsAt = now + 30 * 60_000, firstGameAt = startsAt + 30 * 60_000;
+  const actor = { id: uuid(8171), name: "Manager" };
+  database.prepare(`INSERT INTO users
+    (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+    VALUES (?, 'end-retry@example.test','end-retry@example.test','Manager','manager','active',1,1,1)`).run(actor.id);
+  const slate = { date: "2026-07-22", firstGameAt,
+    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" }] };
+  const options = () => runtimeOptions(database, {
+    securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
+    dailyFeed: { getSchedule: async () => slate, getSlate: async () => slate,
+      getScores: async () => ({ final: false, pointsByPlayerId: {} }) },
+  });
+  let runtime = createTargetRuntime(options()), dailyDb;
+  try {
+    const { room } = await runtime.daily.create({ actor, input: { name: "Original end", capacity: 1,
+      slateDate: slate.date, auctionStartsAt: new Date(startsAt).toISOString() } });
+    now = startsAt;
+    await runtime.daily.bid({ actor, roomId: room.id, input: { playerId: "88", amount: 90 } });
+    const deduplicationKey = `daily:end:${room.id}:${startsAt}:${actor.id}`;
+    // Fixture representing an older release's delivered natural-deadline event,
+    // with its sidecar acknowledgement lost before the new closure rule existed.
+    runtime.repositories.notificationWriter.insert({ id: uuid(8172), userId: actor.id, leagueId: null,
+      eventType: "daily_auction_ended", messageDataJson: JSON.stringify({ roomId: room.id, roomName: room.name, auctionStartsAt: room.auctionStartsAt }),
+      relatedFeature: "daily", relatedRecordId: room.id, deliveryStatus: "delivered", createdAtMs: firstGameAt,
+      deliveredAtMs: firstGameAt + 1000, deduplicationKey });
+    database.prepare("UPDATE notifications SET read_at_ms=?,version=version+1 WHERE id=?").run(firstGameAt + 2000, uuid(8172));
+    const inboxBefore = database.prepare("SELECT * FROM notifications ORDER BY id").all();
+    runtime.close();
+    dailyDb = new (require("node:sqlite").DatabaseSync)(database.name + ".hundo-daily.sqlite3");
+    const read = () => dailyDb.prepare("SELECT * FROM rooms WHERE id=?").get(room.id);
+    const before = read(), info = JSON.parse(before.info);
+    assert.equal(info.earlyClosureAt, undefined);
+    now = firstGameAt + 60_000;
+    runtime = createTargetRuntime(options());
+    assert.equal(runtime.daily.room({ actor, roomId: room.id }).room.auctionEndsAt, new Date(startsAt + 5 * 60_000).toISOString());
+    await runtime.daily.runMaintenance();
+    assert.deepEqual(database.prepare("SELECT * FROM notifications ORDER BY id").all(), inboxBefore,
+      "Retry preserves original content, timestamps, read state and version without another inbox item");
+    const acknowledged = { ...info, earlyClosureAt: startsAt + 5 * 60_000, notificationReceipts: [deduplicationKey] };
+    assert.deepEqual(JSON.parse(read().info), acknowledged);
+    assert.deepEqual({ ...read(), info: before.info }, { ...before }, "Only normal closure metadata and the missing receipt change");
+    await runtime.daily.runMaintenance();
+    assert.deepEqual(JSON.parse(read().info), acknowledged);
+    runtime.close();
+    const conflict = { ...acknowledged, name: "Different event content", notificationReceipts: [] };
+    dailyDb.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(conflict), room.id);
+    const conflictRow = read();
+    runtime = createTargetRuntime(options());
+    await runtime.daily.runMaintenance();
+    assert.deepEqual(database.prepare("SELECT * FROM notifications ORDER BY id").all(), inboxBefore);
+    assert.deepEqual(read(), conflictRow, "A different event payload cannot receive an acknowledgement");
+  } finally {
+    runtime.close();
+    dailyDb?.close();
+  }
+});
+
 test("Hundo Daily plays a room through authenticated HTTP without changing season records", async (t) => {
   const database = createDatabase(t);
   seedComposedMatchupOccurrenceScope(database, 9000);

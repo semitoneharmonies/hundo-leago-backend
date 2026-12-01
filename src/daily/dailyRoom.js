@@ -3,6 +3,7 @@
 const { scoringCategories, playerScoringDetails, teamScoringDetails } = require("./dailyScoring");
 const { CLASSIC_VERSION, capBonusRatePercent, dailyTeamScore } = require("./dailyTeamScore");
 const { winnerComment } = require("./dailyWinnerComments");
+const { auctionRules } = require("./dailySchedule");
 
 const MINUTE = 60_000;
 const MINUTE_FLOOR_VERSION = "minute-floor-v1";
@@ -10,9 +11,9 @@ const RULES = Object.freeze({ cap: 100, minBid: 1, lotSeconds: 120, forwards: 3,
 const ROSTER_SIZE = RULES.forwards + RULES.defense + RULES.extras;
 const FORWARDS = new Set(["F", "C", "L", "R", "LW", "RW"]);
 const iso = (value) => new Date(value).toISOString();
-const auctionEnd = (room) => room.practiceEndsAt ?? (room.scheduledStartsAt === undefined ? room.firstGameAt
-  : Math.min(room.firstGameAt, room.scheduledStartsAt + 30 * MINUTE));
-const auctionStart = (room) => room.scheduledStartsAt ?? auctionEnd(room) - 30 * MINUTE;
+const auctionEnd = (room) => room.practiceEndsAt ?? room.plannedAuctionEndsAt ?? (room.scheduledStartsAt === undefined ? room.firstGameAt
+  : Math.min(room.firstGameAt, room.scheduledStartsAt + auctionRules(room).minutes * MINUTE));
+const auctionStart = (room) => room.scheduledStartsAt ?? auctionEnd(room) - auctionRules(room).minutes * MINUTE;
 const biddingVersion = (room) => room.biddingVersion === MINUTE_FLOOR_VERSION ? MINUTE_FLOOR_VERSION : "classic";
 const biddingStart = (room) => room.biddingStartsAt ?? auctionStart(room);
 const nominationMinimum = (room, now) => biddingVersion(room) === MINUTE_FLOOR_VERSION
@@ -30,25 +31,44 @@ function requireActor(actor) {
   }
 }
 
-function rostersFilledAt(room, now) {
-  if (!room.members.length || room.lots?.length !== room.members.length * ROSTER_SIZE) return null;
-  const signed = new Map(room.members.map(({ id }) => [id, 0]));
+function earlyClosureAt(room, now) {
+  if (Number.isSafeInteger(room.earlyClosureAt)) return room.earlyClosureAt;
+  if (!room.members.length || !room.lots?.length) return null;
+  const signed = new Map(room.members.map(({ id }) => [id, { count: 0, spent: 0 }]));
   let completedAt = 0;
   for (const lot of room.lots) {
-    // Active bids reserve slots but are not signings, even when a manager leads.
+    // Every active lot must settle first: its frozen minimum can still be cheap,
+    // and losing bids release their reserved dollars and roster slots.
     if (lot.endsAt > now) return null;
     const winner = winningBid(lot);
-    signed.set(winner.userId, (signed.get(winner.userId) ?? 0) + 1);
+    const team = signed.get(winner.userId);
+    team.count++;
+    team.spent += winner.amount;
     completedAt = Math.max(completedAt, lot.endsAt);
   }
-  return room.members.every(({ id }) => signed.get(id) === ROSTER_SIZE) ? completedAt : null;
+  if ([...signed.values()].every(team => team.count === ROSTER_SIZE)) return completedAt;
+  // Historical terminal rooms without a saved early close retain their old timing.
+  if (room.finished || room.closed || room.void) return null;
+  completedAt = Math.max(completedAt, auctionStart(room));
+  for (const { count, spent } of signed.values()) {
+    if (count === ROSTER_SIZE) continue;
+    const maxAmount = RULES.cap - spent - (ROSTER_SIZE - count - 1) * RULES.minBid;
+    if (biddingVersion(room) !== MINUTE_FLOOR_VERSION) {
+      if (maxAmount >= RULES.minBid) return null;
+    } else {
+      // The rising floor is 1 + elapsed whole minutes. This is the first instant
+      // it exceeds the legal bid, independently of when a poll observes it.
+      completedAt = Math.max(completedAt, biddingStart(room) + Math.max(0, maxAmount) * MINUTE);
+    }
+  }
+  return completedAt <= now && completedAt < auctionEnd(room) ? completedAt : null;
 }
 
 function phase(room, now) {
   if (room.closed) return "closed";
   if (room.void) return "void";
   if (room.finished) return "finished";
-  if (now >= auctionEnd(room) || rostersFilledAt(room, now) !== null) return "locked";
+  if (now >= auctionEnd(room) || earlyClosureAt(room, now) !== null) return "locked";
   if (now >= auctionStart(room)) return "auction";
   return "waiting";
 }
@@ -58,13 +78,15 @@ function summary(room, actor, now) {
   return {
     id: room.id, name: room.name, capacity: room.capacity, memberCount: room.members.length,
     biddingVersion: biddingVersion(room),
+    auctionFormat: room.auctionFormat ?? "standard", auctionDurationMinutes: auctionRules(room).minutes,
+    playerAuctionSeconds: auctionRules(room).seconds,
     scoringVersion: room.scoringVersion ?? CLASSIC_VERSION, capBonusRatePercent: capBonusRatePercent(room),
     allowSpectatorChat: room.allowSpectatorChat === true,
     joined: room.members.some((member) => member.id === actor?.id),
     commissionerId: room.commissionerId, commissionerName: room.members.find(member => member.id === room.commissionerId)?.name ?? null,
     date: room.date, firstGameAt: iso(room.firstGameAt),
     mode: room.mode ?? "scheduled", auctionStartsAt: iso(auctionStart(room)),
-    auctionEndsAt: iso(Math.min(auctionEnd(room), rostersFilledAt(room, now) ?? Infinity)), phase: currentPhase,
+    auctionEndsAt: iso(Math.min(auctionEnd(room), earlyClosureAt(room, now) ?? Infinity)), phase: currentPhase,
     winners: (room.winners || []).map(winner => ({ ...winner, comment: winnerComment(room, winner) })),
     canClose: currentPhase !== "closed" && (actor?.isAdmin === true ||
       (actor?.id === room.commissionerId && (currentPhase === "finished" || currentPhase === "void"))),
@@ -116,7 +138,7 @@ function bidLimit(team, position) {
 }
 
 function roomView(room, slate, actor, now) {
-  const detail = { ...summary(room, actor, now), rules: RULES, scoringCategories };
+  const detail = { ...summary(room, actor, now), rules: { ...RULES, lotSeconds: auctionRules(room).seconds }, scoringCategories };
   // A closed room's display must not continue increasing after its last legal bid.
   const minimumTime = Math.min(now, Date.parse(detail.auctionEndsAt) - 1,
     room.closedAt ?? Infinity, room.voidAt ?? Infinity);
@@ -137,7 +159,7 @@ function roomView(room, slate, actor, now) {
   const nominated = new Set(room.lots.map((lot) => lot.playerId));
   return {
     ...detail,
-    games: (slate.games ?? []).filter(game => game.awayTeam && game.homeTeam)
+    games: (slate.games ?? []).filter(game => game.awayTeam && game.homeTeam && (!slate.selectionVersion || !game.excluded))
       .map(({ id, awayTeam, homeTeam, startsAtMs }) => ({ id, awayTeam, homeTeam,
         startsAtMs: Number.isSafeInteger(startsAtMs) && startsAtMs >= 0 ? startsAtMs : null })),
     members: room.members.map(({ id, name }) => {
@@ -146,7 +168,7 @@ function roomView(room, slate, actor, now) {
       return { id, name, roster, spent, reserved: mine ? reserved : null, remainingCap: RULES.cap - spent,
         availableCap: mine ? RULES.cap - spent - reserved : null, ...dailyTeamScore(room, pointsHundredths, spent), ...teamScoringDetails(roster) };
     }),
-    availablePlayers: ["waiting", "auction"].includes(detail.phase) ? slate.players.filter((player) => !nominated.has(player.id)) : [],
+    availablePlayers: ["waiting", "auction"].includes(detail.phase) ? slate.players.filter((player) => !player.ineligible && !nominated.has(player.id)) : [],
     auctions: room.lots.filter((lot) => !room.void && now < lot.endsAt).map((lot) => ({
       ...byId.get(lot.playerId), bidCount: lot.bids.length, endsAt: iso(lot.endsAt),
       minimumBid: lotMinimum(room, lot),
@@ -165,7 +187,7 @@ function placeBid(room, slate, actor, playerId, amount, now) {
   if (previous && previous.amount === amount) return;
   if (phase(room, now) !== "auction") reject(409, "DAILY_AUCTION_INACTIVE", "Bidding is closed.");
   const player = slate.players.find((entry) => entry.id === playerId);
-  if (!player) reject(400, "DAILY_INELIGIBLE_PLAYER", "Choose a player from this room’s slate.");
+  if (!player || player.ineligible) reject(400, "DAILY_INELIGIBLE_PLAYER", "Choose a player from this room’s slate.");
   if (lot && now >= lot.endsAt) reject(409, "DAILY_PLAYER_SIGNED", "This player has already signed.");
   if (previous) reject(409, "DAILY_BID_BINDING", "Your bid on this player is already binding.");
 
@@ -191,7 +213,7 @@ function placeBid(room, slate, actor, playerId, amount, now) {
       room.biddingStartsAt = auctionStart(room);
     }
     room.lots.push({ playerId, nominatedAt: now, minimumBid,
-      endsAt: Math.min(now + RULES.lotSeconds * 1000, auctionEnd(room)), bids: [offer] });
+      endsAt: Math.min(now + auctionRules(room).seconds * 1000, auctionEnd(room)), bids: [offer] });
   }
 }
 
@@ -229,4 +251,4 @@ function scoreRoom(room, pointsByPlayerId, final, voided, now) {
   }
 }
 
-module.exports = { MINUTE, MINUTE_FLOOR_VERSION, ROSTER_SIZE, auctionStart, auctionEnd, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom };
+module.exports = { MINUTE, MINUTE_FLOOR_VERSION, ROSTER_SIZE, auctionStart, auctionEnd, earlyClosureAt, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom };

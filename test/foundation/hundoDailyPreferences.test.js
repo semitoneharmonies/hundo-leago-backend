@@ -50,7 +50,10 @@ test("room choices are future Pacific quarter-hours ending at least thirty minut
   assert.equal(option.auctionStartOptions.at(-1), "2026-11-19T23:30:00.000Z");
   assert.ok(option.auctionStartOptions.includes(input.auctionStartsAt));
   at(puck - 30 * MINUTE);
-  assert.equal((await daily.lobby({ actor: host })).slateOptions[0].status, "locked");
+  const rapidOnly = (await daily.lobby({ actor: host })).slateOptions[0];
+  assert.equal(rapidOnly.status, "open");
+  assert.deepEqual(rapidOnly.auctionStartOptions, []);
+  assert.ok(rapidOnly.rapidAuctionStartOptions.length > 0);
   const historical = auctionStartOptions("2025-11-02", Date.parse("2025-11-03T03:00Z"), Date.parse("2025-11-02T06:00Z"));
   assert.ok(historical.includes("2025-11-02T08:00:00.000Z") && historical.includes("2025-11-02T09:00:00.000Z"));
   assert.equal(new Set(historical).size, historical.length, "Repeated historical local hours remain distinct UTC instants");

@@ -35,7 +35,8 @@ function dailyNotices(room, now) {
     if (room.mode !== "practice") add(member, "reminder", "daily_auction_reminder", start - 10 * MINUTE, start, "Auction starts soon");
     add(member, "start", "daily_auction_started", start, Math.min(start + 5 * MINUTE, end), "Auction is open");
     const signed = room.lots.some(lot => lot.endsAt <= now && lot.bids.reduce((a, b) => b.amount > a.amount ? b : a).userId === member.id);
-    if (view.phase === "auction" && !signed) add(member, "idle", "daily_auction_idle", end - 15 * MINUTE, end - 14 * MINUTE,
+    const idleAt = end - Math.min(15, view.auctionDurationMinutes / 2) * MINUTE;
+    if (view.phase === "auction" && !signed) add(member, "idle", "daily_auction_idle", idleAt, idleAt + MINUTE,
       `${Math.ceil((end - now) / MINUTE)} minutes left — sign your first player`);
     add(member, "end", "daily_auction_ended", end, end + 30 * MINUTE, "Auction complete");
   }

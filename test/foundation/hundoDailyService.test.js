@@ -37,7 +37,8 @@ test("today and tomorrow each create a room with its own Vancouver slate, remind
   const daily = createDailyService({ filename: ":memory:", clock: () => now, feed: { getSchedule: get, getSlate: get } });
   t.after(() => daily.close());
   const { slateOptions, slate: defaultSlate } = await daily.lobby({ actor: host });
-  assert.deepEqual(slateOptions.map(({ day, status, date }) => [day, status, date]),
+  assert.equal(slateOptions.length, 8);
+  assert.deepEqual(slateOptions.slice(0, 2).map(({ day, status, date }) => [day, status, date]),
     [["today", "open", slate.date], ["tomorrow", "open", tomorrow.date]]);
   assert.deepEqual(defaultSlate, { date: slate.date, firstGameAt: puckDrop, auctionStartsAt: puckDrop - 30 * minute });
   const { room: first } = await daily.create({ actor: host, input: { name: "Today", capacity: 3 } });
@@ -63,12 +64,12 @@ test("an empty tomorrow cannot create a different day's room and old next-game r
   const get = async date => date === slate.date ? slate : date === next.date ? next : null;
   const daily = createDailyService({ filename: ":memory:", clock: () => now, feed: { getSchedule: get, getSlate: get } });
   t.after(() => daily.close());
-  for (const date of ["2026-11-17", next.date, "2030-11-19"]) {
+  for (const date of ["2026-11-17", "2030-11-19"]) {
     await assert.rejects(daily.create({ actor: host, input: { ...input, slateDate: date } }), { code: "DAILY_SLATE_CHANGED" });
   }
   now = puckDrop;
   const lobby = await daily.lobby({ actor: host });
-  assert.deepEqual(lobby.slateOptions.map(option => option.status), ["locked", "no_games", "open"]);
+  assert.deepEqual(lobby.slateOptions.map(option => option.status), ["locked", "no_games", "no_games", "open", "no_games", "no_games", "no_games", "no_games"]);
   assert.equal(lobby.rooms.length, 0);
   assert.equal(lobby.slate.date, next.date);
   await assert.rejects(daily.create({ actor: host, input: { ...input, slateDate: "2026-11-17" } }), { code: "DAILY_SLATE_CHANGED" });
@@ -86,7 +87,7 @@ test("tomorrow follows the Vancouver calendar across fall DST and stays selectab
   const daily = createDailyService({ filename: ":memory:", clock: () => now, feed });
   t.after(() => daily.close());
   const lobby = await daily.lobby({ actor: host });
-  assert.deepEqual(lobby.slateOptions.map(({ date, status }) => [date, status]),
+  assert.deepEqual(lobby.slateOptions.slice(0, 2).map(({ date, status }) => [date, status]),
     [["2025-11-02", "unavailable"], ["2025-11-03", "open"]]);
   assert.equal(lobby.slateUnavailable, false);
   await assert.rejects(daily.create({ actor: host, input: { ...input, slateDate: "2025-11-02" } }), { code: "DAILY_SCHEDULE_UNAVAILABLE" });
@@ -103,7 +104,8 @@ test("winter lobby and practice creation roll to the next Vancouver date at 07:0
   assert.equal((await daily.lobby({ actor: host })).practiceSlate.date, slate.date);
   now++;
   const lobby = await daily.lobby({ actor: host });
-  assert.deepEqual(lobby.slateOptions.map(row => row.date), [tomorrow.date, "2026-11-18"]);
+  assert.equal(lobby.slateOptions.length, 8);
+  assert.deepEqual(lobby.slateOptions.slice(0, 2).map(row => row.date), [tomorrow.date, "2026-11-18"]);
   assert.equal(lobby.practiceSlate.date, tomorrow.date);
   await assert.rejects(daily.create({ actor: host, input: { ...input, mode: "practice" } }), { code: "DAILY_SLATE_CHANGED" });
   for (const mode of ["scheduled", "practice"]) {

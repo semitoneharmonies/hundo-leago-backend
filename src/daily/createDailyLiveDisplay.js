@@ -2,6 +2,7 @@ const { addScoringStats, emptyScoringStats, normalizeScoringStats, calculateExpa
 const { teamScoringDetails } = require("./dailyScoring");
 const { vancouverDate } = require("./vancouverDate");
 const { dailyTeamScore } = require("./dailyTeamScore");
+const { SLATE_SELECTION_VERSION } = require("./dailySchedule");
 
 // Presentation only: never calls the provider, writes a score, awards winners,
 // changes a bid, or supplies input to settlement. It joins the latest replacement
@@ -19,11 +20,14 @@ function createDailyLiveDisplay({ liveStatistics } = {}) {
       if (status === "unavailable") return { ...room, live };
       if (slate.date !== room.date || !Array.isArray(slate.games)) throw new TypeError("Daily live slate is incomplete.");
       const savedGames = new Map(slate.games.map(game => [String(game.id), game]));
+      const frozen = slate.selectionVersion === SLATE_SELECTION_VERSION;
+      const disqualified = new Set(slate.disqualifiedGameIds || []);
       if (savedGames.size !== slate.games.length) throw new TypeError("Daily slate repeats a game.");
       const candidates = new Map();
       for (const game of snapshot.games || []) {
         const saved = savedGames.get(game.gameId);
         if (!saved || saved.excluded || saved.gameType !== 2 || !["live", "final"].includes(game.state)) continue;
+        if (frozen && (disqualified.has(game.gameId) || saved.startsAtMs < slate.eligibleAfterMs)) continue;
         if (game.nhlSeasonKey !== saved.season || game.startsAtMs !== saved.startsAtMs || vancouverDate(game.startsAtMs) !== room.date) continue;
         if (candidates.has(game.gameId) || !Array.isArray(game.playerGames)) throw new TypeError("Daily live game coverage is ambiguous.");
         const players = new Map();
@@ -53,6 +57,7 @@ function createDailyLiveDisplay({ liveStatistics } = {}) {
           const extra = emptyScoringStats(), gameIds = [];
           for (const [gameId, { saved, players }] of candidates) {
             if (accepted.has(gameId)) continue;
+            if (frozen && !player.gameIds?.includes(gameId)) continue;
             const teamId = player.team === saved.homeTeam ? saved.homeTeamId : player.team === saved.awayTeam ? saved.awayTeamId : null;
             if (teamId === null) continue;
             const row = players.get(player.id);

@@ -3,12 +3,12 @@ const { createDailyStore } = require("./createDailyStore");
 const { vancouverDate } = require("./vancouverDate");
 const { createHundoDailyFeed } = require("../infrastructure/nhl/HundoDailyFeed");
 const { createDailyLiveDisplay } = require("./createDailyLiveDisplay");
-const { auctionStartOptions, parseAuctionStart } = require("./dailySchedule");
+const { auctionStartOptions, parseAuctionStart, validateAuctionFormat, auctionRules, eligibleGames } = require("./dailySchedule");
 const { validateDailyAppearance } = require("./dailyProfile");
 const { requireActor } = require("./dailyRoom");
 const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences } = require("./dailyNotifications");
 const { spectatorChatSetting } = require("./dailyChat");
-const { validateCapSavingsBonus } = require("./dailyTeamScore");
+const { capBonusBasisPoints } = require("./dailyTeamScore");
 const { validateLeaderboardQuery, validateHistoryQuery } = require("./dailyHistory");
 
 const MINUTE = 60_000;
@@ -55,39 +55,38 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     return existing() || fail(404, "DAILY_ROOM_MISSING", "This room could not be found.");
   }
   async function dayOption(date, day) {
-    const option = { date, day, status: "no_games", firstGameAt: null, auctionStartsAt: null, auctionStartOptions: [] };
+    const option = { date, day, status: "no_games", firstGameAt: null, auctionStartsAt: null, auctionStartOptions: [], rapidAuctionStartOptions: [], games: [] };
     try {
       const schedule = await feed.getSchedule(date);
       if (!schedule) return option;
       if (schedule.date !== date || !Number.isSafeInteger(schedule.firstGameAt)) {
         return { ...option, status: "unavailable" };
       }
-      const choices = auctionStartOptions(date, schedule.firstGameAt, clock());
-      return { ...option, status: choices.length ? "open" : "locked", auctionStartOptions: choices,
-        firstGameAt: schedule.firstGameAt, auctionStartsAt: schedule.firstGameAt - 30 * MINUTE };
+      const timedGames = schedule.games?.some(game => Number.isSafeInteger(game.startsAtMs));
+      const source = timedGames ? schedule : schedule.firstGameAt;
+      const choices = auctionStartOptions(date, source, clock());
+      const rapidChoices = auctionStartOptions(date, source, clock(), "rapid");
+      const firstGameAt = timedGames ? eligibleGames(schedule, clock() + 1, clock())[0]?.startsAtMs ?? schedule.firstGameAt : schedule.firstGameAt;
+      return { ...option, status: choices.length || rapidChoices.length ? "open" : "locked", auctionStartOptions: choices,
+        rapidAuctionStartOptions: rapidChoices, games: (schedule.games || []).map(({ id, awayTeam, homeTeam, startsAtMs, gameState }) =>
+          ({ id, awayTeam, homeTeam, startsAtMs, gameState })),
+        firstGameAt, auctionStartsAt: firstGameAt - 30 * MINUTE };
     } catch {
       return { ...option, status: "unavailable" };
     }
   }
   async function roomDates(today) {
-    const options = await Promise.all([
-      dayOption(today, "today"), dayOption(dateAfter(today, 1), "tomorrow"),
-    ]);
-    if (!options.some(option => ["open", "unavailable"].includes(option.status))) {
-      // Keep the original next-game option across breaks in the NHL schedule.
-      for (let offset = 2; offset < 7; offset++) {
-        const next = await dayOption(dateAfter(today, offset), "next");
-        if (next.status === "open" || next.status === "unavailable") {
-          options.push(next);
-          break;
-        }
-      }
-    }
-    return options;
+    return Promise.all(Array.from({ length: 8 }, (_, offset) =>
+      dayOption(dateAfter(today, offset), offset === 0 ? "today" : offset === 1 ? "tomorrow" : "future")));
   }
-  async function lobby({ actor }) {
+  async function lobby({ actor, query }) {
     const rooms = existing()?.listRooms({ actor }) || [];
-    const slateOptions = await roomDates(vancouverDate(clock()));
+    let slateOptions = await roomDates(vancouverDate(clock()));
+    if (query?.compactStarts === "1") {
+      const range = (choices, stepMinutes) => choices.length ? { first: choices[0], last: choices.at(-1), stepMinutes } : null;
+      slateOptions = slateOptions.map(({ auctionStartOptions, rapidAuctionStartOptions, ...option }) => ({ ...option,
+        auctionStartRange: range(auctionStartOptions, 15), rapidAuctionStartRange: range(rapidAuctionStartOptions, 5) }));
+    }
     const selected = slateOptions.find(option => option.status === "open");
     const slate = selected ? { date: selected.date, firstGameAt: selected.firstGameAt, auctionStartsAt: selected.auctionStartsAt } : null;
     const today = slateOptions[0];
@@ -95,15 +94,16 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
       status: today.firstGameAt === null ? today.status : "available" };
     return { rooms, slate, slateOptions, practiceSlate, slateUnavailable: !slate && slateOptions.some(option => option.status === "unavailable") };
   }
-  async function selectRoomDate(requested, legacyStart) {
+  async function selectRoomDate(requested, legacyStart, format) {
     const today = vancouverDate(clock());
     const tomorrow = dateAfter(today, 1);
     let option;
-    if (requested === today || requested === tomorrow) {
-      option = await dayOption(requested, requested === today ? "today" : "tomorrow");
-    } else if (!requested || (requested > tomorrow && requested <= dateAfter(today, 6))) {
+    if (requested >= today && requested <= dateAfter(today, 7)) {
+      option = await dayOption(requested, requested === today ? "today" : requested === tomorrow ? "tomorrow" : "future");
+    } else if (!requested) {
       const options = await roomDates(today);
-      option = options.find(item => item.status === "open" || (legacyStart && item.firstGameAt > clock()));
+      option = options.find(item => (format === "rapid" ? item.rapidAuctionStartOptions : item.auctionStartOptions).length ||
+        (legacyStart && item.firstGameAt > clock()));
       if (!option && options.some(item => item.status === "unavailable")) {
         fail(503, "DAILY_SCHEDULE_UNAVAILABLE", "The NHL schedule is temporarily unavailable. Try again shortly.");
       }
@@ -118,29 +118,33 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     return option.date;
   }
   async function create({ actor, input, requestId }) {
-    const { name, capacity, slateDate, auctionStartsAt, mode = "scheduled" } = input || {};
+    const { name, capacity, slateDate, auctionStartsAt, mode = "scheduled", capBonusRatePercent } = input || {};
+    const auctionFormat = validateAuctionFormat(input?.auctionFormat);
     const allowSpectatorChat = spectatorChatSetting(input?.allowSpectatorChat);
-    const capSavingsBonus = validateCapSavingsBonus(input?.capSavingsBonus);
-    const scheduledStartsAt = parseAuctionStart(auctionStartsAt);
+    const capSavingsBonus = input?.capSavingsBonus;
+    capBonusBasisPoints(capBonusRatePercent, capSavingsBonus);
+    const scheduledStartsAt = parseAuctionStart(auctionStartsAt, auctionFormat);
     if (!["scheduled", "practice"].includes(mode)) fail(400, "DAILY_MODE_INVALID", "Choose a scheduled or practice room.");
     if (typeof name !== "string" || !name.trim() || name.trim().length > 60 || !Number.isSafeInteger(capacity) || capacity < 1 ||
       (slateDate !== undefined && (typeof slateDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(slateDate)))) {
       fail(400, "DAILY_INPUT_INVALID", "Enter a room name (up to 60 characters) and a positive number of seats.");
     }
     if (mode === "practice" && scheduledStartsAt !== undefined) fail(400, "DAILY_START_INVALID", "Practice auctions start immediately.");
-    const request = { actor, name, capacity, slateDate, requestId, mode, scheduledStartsAt, allowSpectatorChat, capSavingsBonus };
+    const request = { actor, name, capacity, slateDate, requestId, mode, scheduledStartsAt, allowSpectatorChat, capSavingsBonus, auctionFormat, capBonusRatePercent };
     const replay = requestId && existing()?.replayCreate(request);
     if (replay) return { room: replay };
     const practice = mode === "practice";
-    const date = practice ? vancouverDate(clock()) : await selectRoomDate(slateDate, scheduledStartsAt === undefined);
+    const date = practice ? vancouverDate(clock()) : await selectRoomDate(slateDate, scheduledStartsAt === undefined, auctionFormat);
     if (practice && slateDate && slateDate !== date) {
       fail(409, "DAILY_SLATE_CHANGED", "Practice rooms use today's NHL games. Refresh the lobby.");
     }
-    const slate = await feed.getSlate(date);
+    const eligibleAfterMs = scheduledStartsAt === undefined ? clock() + 1 : scheduledStartsAt + auctionRules({ auctionFormat }).minutes * MINUTE;
+    const slate = await feed.getSlate(date, practice ? undefined : { eligibleAfterMs });
     if (!slate || slate.date !== date || (practice && vancouverDate(clock()) !== date)) {
       fail(409, "DAILY_SLATE_CHANGED", "There is no available NHL slate for that date. Refresh the lobby.");
     }
     if (!practice && slate.firstGameAt <= clock()) fail(409, "DAILY_LOCKED", "The first game has already started.");
+    if (!practice && slate.selectionVersion && scheduledStartsAt === undefined) slate.eligibleAfterMs = slate.firstGameAt;
     return { room: writable().createRoom({ ...request, slate }) };
   }
 
@@ -223,6 +227,14 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
         if (stopped) return;
         if (slate) current.refreshWaitingSlate(slate);
         else current.voidWaitingDate(date);
+      } catch { logFailure("schedule"); }
+    }
+    for (const room of current.listWaitingRoomSlates()) {
+      if (stopped) return;
+      try {
+        const slate = await feed.getSlate(room.date, { eligibleAfterMs: room.slate.eligibleAfterMs,
+          gameIds: room.slate.selectedGameIds, disqualifiedGameIds: room.slate.disqualifiedGameIds });
+        if (!stopped) current.refreshRoomSlate(room.id, slate);
       } catch { logFailure("schedule"); }
     }
     if (stopped) return;

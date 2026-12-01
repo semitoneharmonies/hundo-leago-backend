@@ -3,6 +3,7 @@ const { createDailyPoolRanker } = require("./createDailyPoolRanker");
 const { vancouverDate } = require("../../daily/vancouverDate");
 const { normalizeExpandedReports } = require("./normalizeExpandedReports");
 const { easternStart } = require("./NhlCompletedGameAdapter");
+const { eligibleGames, SLATE_SELECTION_VERSION } = require("../../daily/dailySchedule");
 
 const WEB = "https://api-web.nhle.com/v1";
 const STATS = "https://api.nhle.com/stats/rest/en";
@@ -120,7 +121,8 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
             ["FUT", "PRE", "LIVE", "CRIT", "FINAL", "OFF"].includes(raw.gameState)));
           ids.add(id);
           games.push({ id, season, gameType: raw.gameType, startsAtMs, homeTeam, awayTeam,
-            homeTeamId: nhlId(raw.homeTeam.id), awayTeamId: nhlId(raw.awayTeam.id), excluded: excluded(raw.gameScheduleState) });
+            homeTeamId: nhlId(raw.homeTeam.id), awayTeamId: nhlId(raw.awayTeam.id), gameState: raw.gameState,
+            excluded: excluded(raw.gameScheduleState) });
         }
       }
       games.sort((a, b) => a.startsAtMs - b.startsAtMs || a.id.localeCompare(b.id));
@@ -195,15 +197,26 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
     });
   }
 
-  async function getSlate(date) {
-    const schedule = await getSchedule(date);
+  async function getSlate(date, { eligibleAfterMs, gameIds, disqualifiedGameIds = [] } = {}) {
+    let schedule = await getSchedule(date);
     if (!schedule) return null;
+    if (eligibleAfterMs !== undefined) {
+      const permitted = gameIds && new Set(gameIds), disqualified = new Set(disqualifiedGameIds);
+      const games = eligibleGames(schedule, eligibleAfterMs, nowMs()).filter(game =>
+        (!permitted || permitted.has(game.id)) && !disqualified.has(game.id));
+      if (!games.length) return null;
+      schedule = { ...schedule, firstGameAt: games[0].startsAtMs, games,
+        selectionVersion: SLATE_SELECTION_VERSION, eligibleAfterMs,
+        selectedGameIds: gameIds ? [...gameIds] : games.map(game => game.id),
+        disqualifiedGameIds: gameIds ? gameIds.filter(id => !games.some(game => game.id === id)) : [] };
+    }
     const rows = await Promise.all(schedule.games.map(async game => {
       const confirmed = await confirmedLineup(game);
-      if (confirmed) return confirmed;
+      if (confirmed) return confirmed.map(player => ({ ...player, ...(eligibleAfterMs === undefined ? {} : { gameIds: [game.id] }) }));
       const sides = [[game.homeTeam, game.awayTeam], [game.awayTeam, game.homeTeam]];
       return (await Promise.all(sides.map(async ([team, opponent]) =>
-        (await teamRoster(team, game.season)).map(player => ({ ...player, opponent }))))).flat();
+        (await teamRoster(team, game.season)).map(player => ({ ...player, opponent,
+          ...(eligibleAfterMs === undefined ? {} : { gameIds: [game.id] }) }))))).flat();
     }));
     const byPlayer = new Map();
     for (const player of rows.flat()) {
@@ -211,6 +224,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
       if (previous) {
         check(previous.team === player.team && previous.position === player.position && previous.opponent !== player.opponent);
         byPlayer.set(player.id, { ...player, opponent: previous.opponent + " / " + player.opponent,
+          ...(eligibleAfterMs === undefined ? {} : { gameIds: [...previous.gameIds, ...player.gameIds] }),
           lineupStatus: previous.lineupStatus === "confirmed" ? player.lineupStatus : "projected" });
       } else byPlayer.set(player.id, player);
     }
@@ -261,7 +275,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
           row.teamAbbrev === (row.homeRoad === "H" ? game.homeTeam : game.awayTeam) &&
           row.opponentTeamAbbrev === (row.homeRoad === "H" ? game.awayTeam : game.homeTeam));
         box.delete(playerId);
-        result.push({ playerId, stats: categories.get(game.id + ":" + playerId) });
+        result.push({ playerId, gameId: game.id, stats: categories.get(game.id + ":" + playerId) });
       }
       for (const game of games) {
         const count = summary.filter(row => String(row.gameId) === game.id).length;
@@ -276,8 +290,12 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
   async function getScores(slate) {
     const current = await dayGames(slate.date);
     const byId = new Map(slate.games.map(game => [game.id, game]));
-    for (const game of current) byId.set(game.id, game);
-    const games = [...byId.values()].filter(game => !game.excluded).sort((a, b) => a.id.localeCompare(b.id));
+    const frozen = slate.selectionVersion === SLATE_SELECTION_VERSION;
+    for (const game of current) if (!frozen || byId.has(game.id)) byId.set(game.id, game);
+    const disqualified = new Set(slate.disqualifiedGameIds || []);
+    const games = [...byId.values()].filter(game => !game.excluded && (!frozen ||
+      (!disqualified.has(game.id) && game.startsAtMs >= slate.eligibleAfterMs)))
+      .sort((a, b) => a.id.localeCompare(b.id));
     const present = new Set(current.map(game => game.id));
     const completed = [];
     const activeGames = [];
@@ -307,16 +325,17 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
     const pointsByPlayerId = Object.fromEntries([...players.keys()].map(id => [id, 0]));
     const collectedStats = Object.fromEntries([...players.keys()].map(id => [id, emptyScoringStats()]));
     for (let i = 0; i < completed.length; i += 2) {
-      for (const { playerId, stats } of await completedStats(completed.slice(i, i + 2))) {
+      for (const { playerId, gameId, stats } of await completedStats(completed.slice(i, i + 2))) {
         const player = players.get(playerId);
-        if (player) {
+        if (player && (!frozen || player.gameIds?.includes(gameId))) {
           pointsByPlayerId[playerId] += calculateExpandedScore(stats, player.position === "D" ? "D" : "F").fantasyPointsHundredths;
           addScoringStats(collectedStats[playerId], stats);
         }
       }
     }
     const playerStatsById = Object.fromEntries([...players.values()].map(player => {
-      const playsFor = game => game.homeTeam === player.team || game.awayTeam === player.team;
+      const playsFor = game => (game.homeTeam === player.team || game.awayTeam === player.team) &&
+        (!frozen || player.gameIds?.includes(game.id));
       const gamesExpected = activeGames.filter(playsFor).length;
       const gamesCollected = completed.filter(playsFor).length;
       const collectedGameIds = completed.filter(playsFor).map(game => game.id).sort();

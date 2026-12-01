@@ -45,8 +45,44 @@ function fixture() {
     return { ok: true, json: async () => structuredClone(data) };
   } });
   return { feed, day, next, landing, lineup, rosters, calls, reports, states, box, boxes, landings,
-    advance: () => { now += 600_000; } };
+    advance: () => { now += 600_000; }, setNow: value => { now = value; } };
 }
+
+test("custom slates exclude early games before lineup requests and never add another day's game to scoring", async () => {
+  const { feed, day, landing, calls, setNow } = fixture();
+  const close = Date.parse(landing.startTimeUTC);
+  setNow(close - 60 * 60_000);
+  day.games[0] = { ...landing, gameState: "FUT" };
+  day.games.unshift({ ...landing, id: landing.id - 1, startTimeUTC: new Date(close - 2 * 60 * 60_000).toISOString(), gameState: "FINAL" });
+  const slate = await feed.getSlate(day.date, { eligibleAfterMs: close });
+  assert.deepEqual(slate.selectedGameIds, [String(landing.id)]);
+  assert.deepEqual(slate.games.map(game => game.id), [String(landing.id)]);
+  assert.ok(slate.players.every(player => player.gameIds.length === 1 && player.gameIds[0] === String(landing.id)));
+  assert.ok(!calls.some(call => call.includes(String(landing.id - 1))), "excluded game's missing lineup never blocks the selected pool");
+  day.games.push({ ...landing, id: landing.id + 1, startTimeUTC: new Date(close + 60 * 60_000).toISOString() });
+  setNow(close + 10 * 60 * 60_000);
+  const scores = await feed.getScores(slate);
+  assert.equal(scores.final, true, "unselected unfinished games do not delay the result");
+  assert.ok(Object.values(scores.playerStatsById).every(entry => entry.gamesExpected === 1 && entry.gamesCollected === 1));
+  assert.ok(Object.values(scores.pointsByPlayerId).some(points => points > 0));
+});
+
+test("selected game disqualifications and early rescheduling cannot contribute saved or provisional official points", async () => {
+  const { feed, day, landing, setNow } = fixture();
+  const close = Date.parse(landing.startTimeUTC);
+  setNow(close - 60 * 60_000);
+  day.games[0] = { ...landing, gameState: "FUT" };
+  const slate = await feed.getSlate(day.date, { eligibleAfterMs: close });
+  setNow(close + 10 * 60 * 60_000);
+  const disqualified = await feed.getScores({ ...slate, disqualifiedGameIds: [String(landing.id)] });
+  assert.equal(disqualified.voided, true);
+  assert.ok(Object.values(disqualified.pointsByPlayerId).every(points => points === 0));
+  day.games[0].startTimeUTC = new Date(close - 60_000).toISOString();
+  setNow(close + 11 * 60 * 60_000);
+  const movedEarly = await feed.getScores(slate);
+  assert.equal(movedEarly.voided, true);
+  assert.ok(Object.values(movedEarly.pointsByPlayerId).every(points => points === 0));
+});
 
 test("Pacific schedule includes a late game from the next Eastern date, skips postponements, and never reads rosters for a lobby check", async () => {
   const { feed, day, next, landing, calls } = fixture();

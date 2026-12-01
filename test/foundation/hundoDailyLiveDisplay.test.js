@@ -47,6 +47,25 @@ function setup(t, mode = "scheduled") {
 }
 function projector(current) { return createDailyLiveDisplay({ liveStatistics: { readSnapshot: () => current } }); }
 
+test("frozen custom slates apply the same per-player game and disqualification boundaries to live scores", t => {
+  const fixture = setup(t), context = fixture.context();
+  context.slate.selectionVersion = "auction-close-v1";
+  context.slate.eligibleAfterMs = puck;
+  for (const member of context.room.members) for (const player of member.roster) player.gameIds = [slate.games[0].id];
+  const before = structuredClone(context);
+  const other = projector(snapshot([game(1)])).project(context);
+  assert.deepEqual(other.members, context.room.members);
+  assert.deepEqual(other.live.gameIds, []);
+  const valid = projector(snapshot([game(0)])).project(context);
+  assert.ok(valid.members[0].points > 0);
+  for (const guard of [{ disqualifiedGameIds: [slate.games[0].id] }, { eligibleAfterMs: puck + 1 }]) {
+    const filtered = projector(snapshot([game(0)])).project({ ...context, slate: { ...context.slate, ...guard } });
+    assert.deepEqual(filtered.members, context.room.members);
+    assert.deepEqual(filtered.live.gameIds, []);
+  }
+  assert.deepEqual(context, before);
+});
+
 test("Daily live totals preserve signed roster prices, position bonuses, caps, winners and official data", t => {
   const fixture = setup(t), context = fixture.context(), before = structuredClone(context);
   const liveGame = game(0); liveGame.playerGames[1].positionGroup = "F";
