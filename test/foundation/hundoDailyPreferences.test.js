@@ -9,6 +9,7 @@ const { createDailyStore } = require("../../src/daily/createDailyStore");
 const { createDailyService } = require("../../src/daily/createDailyService");
 const { auctionStartOptions } = require("../../src/daily/dailySchedule");
 const { TEAM_PATTERN_DEFINITIONS } = require("../../src/domain/leagues/teamPatternPolicy");
+const { DEFAULT_DAILY_PREFERENCES } = require("../../src/daily/dailyNotifications");
 
 const MINUTE = 60_000;
 const host = { id: "host", name: "Host" }, guest = { id: "guest", name: "Guest" };
@@ -32,6 +33,7 @@ function fixture(t, options = {}) {
     notify: options.notify ?? (notice => { notices.push(structuredClone(notice)); }),
     push: options.push ?? { available: true, send: async (_, payload) => { pushes.push(payload); } }, subscriptions: () => [{}],
   });
+  if (options.pushOptIn) for (const actor of [host, guest]) daily.updateNotificationSettings({ actor, input: { preferences: { ...DEFAULT_DAILY_PREFERENCES, enabled: true } } });
   if (file) file.keep(daily); else t.after(() => daily.close());
   return { daily, notices, pushes, at: time => { now = time; } };
 }
@@ -68,11 +70,13 @@ test("selected early auction locks after thirty minutes and keeps scores provisi
   assert.equal(room.firstGameAt, new Date(puck).toISOString());
   at(start - 1);
   await assert.rejects(daily.bid({ ...request, input: { playerId: "1", amount: 2 } }), { code: "DAILY_AUCTION_INACTIVE" });
+  daily.join({ actor: guest, roomId: room.id });
   at(start);
   await daily.bid({ ...request, input: { playerId: "1", amount: 2 } });
+  await daily.bid({ actor: guest, roomId: room.id, input: { playerId: "2", amount: 1 } });
   at(start + 30 * MINUTE);
   assert.equal(daily.room(request).room.phase, "locked");
-  assert.throws(() => daily.join({ roomId: room.id, actor: guest }), { code: "DAILY_ROOM_LOCKED" });
+  assert.throws(() => daily.join({ roomId: room.id, actor: { id: "late", name: "Late" } }), { code: "DAILY_ROOM_LOCKED" });
   await daily.runMaintenance();
   assert.equal(daily.room(request).room.phase, "locked");
   assert.deepEqual(daily.room(request).room.winners, []);
@@ -114,6 +118,7 @@ test("selected times survive later NHL delays, shorten safely for earlier puck d
   const store = createDailyStore({ filename: ":memory:", clock: () => now });
   t.after(() => store.close());
   const { id: roomId } = store.createRoom({ actor: host, name: "Clock", capacity: 2, slate, scheduledStartsAt: start });
+  store.joinRoom({ actor: guest, roomId });
   const view = () => store.getRoom({ roomId, actor: host });
   store.refreshWaitingSlate({ ...slate, firstGameAt: puck + 30 * MINUTE });
   assert.equal(view().auctionStartsAt, new Date(start).toISOString());
@@ -136,7 +141,7 @@ test("selected times survive later NHL delays, shorten safely for earlier puck d
 });
 
 test("custom-time reminders persist once per participant; joining inside the window is immediately due", async t => {
-  const { daily, at, notices, pushes } = fixture(t);
+  const { daily, at, notices, pushes } = fixture(t, { pushOptIn: true });
   const { room } = await daily.create({ actor: host, input });
   at(start - 10 * MINUTE - 1);
   await daily.runMaintenance();
@@ -188,6 +193,7 @@ test("notices precede slow push delivery and concurrent late-join ticks serializ
   const entered = new Promise(resolve => { enteredPush = resolve; });
   const notices = [];
   const { daily, at } = fixture(t, {
+    pushOptIn: true,
     push: { available: true, send: () => { enteredPush(); return new Promise(resolve => { releasePush = resolve; }); } },
     notify: notice => {
       notices.push(structuredClone(notice));

@@ -8,7 +8,7 @@ const { WINNER_COMMENTS, createWinnerCommentCycle } = require("../../src/daily/d
 const minute = 60_000, day = 86_400_000, start = Date.parse("2026-12-01T19:30:00Z");
 const host = { id: "host", name: "Host" }, guest = { id: "guest", name: "Guest" };
 const slate = { date: "2026-12-01", firstGameAt: start + 30 * minute,
-  players: [{ id: "1", name: "Skater", position: "F", team: "VAN", opponent: "SEA" }] };
+  players: ["1", "2"].map(id => ({ id, name: "Skater " + id, position: "F", team: "VAN", opponent: "SEA" })) };
 function room(id, winners, extra = {}) { return { id, date: "2026-12-01", finishedAt: start, winners, ...extra }; }
 function comments(value) { return value.winners.map(winner => winner.comment); }
 function assertCycles(values) {
@@ -30,6 +30,11 @@ function fixture(t, count = 1) {
     store.joinRoom({ actor: guest, roomId: value.id });
     return value.id;
   });
+  now = start;
+  for (const roomId of ids) {
+    store.bid({ actor: host, roomId, playerId: "1", amount: 1 });
+    store.bid({ actor: guest, roomId, playerId: "2", amount: 1 });
+  }
   now = start + 30 * minute;
   const db = new DatabaseSync(filename), otherStores = [];
   const info = id => JSON.parse(db.prepare("SELECT info FROM rooms WHERE id=?").get(id).info);
@@ -39,8 +44,13 @@ function fixture(t, count = 1) {
     fs.rmSync(directory, { recursive: true, force: true });
   });
   return { filename, ids, db, info, get store() { return store; }, at(value) { now = value; },
-    finish(id, activeStore = store) { activeStore.updateScores({ roomId: id, final: true, pointsByPlayerId: {} }); return info(id); },
-    edit(id, change) { const value = info(id); change(value); db.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(value), id); },
+    finish(id, activeStore = store) { activeStore.updateScores({ roomId: id, final: true, pointsByPlayerId: { "1": 0, "2": 0 } }); return info(id); },
+    edit(id, change) {
+      const value = info(id); change(value);
+      const play = JSON.parse(db.prepare("SELECT play FROM rooms WHERE id=?").get(id).play);
+      if (Number.isSafeInteger(value.finishedAt)) for (const lot of play.lots) lot.endsAt = Math.min(lot.endsAt, value.finishedAt);
+      db.prepare("UPDATE rooms SET info=?,play=? WHERE id=?").run(JSON.stringify(value), JSON.stringify(play), id);
+    },
     reopen() { store.close(); store = createDailyStore({ ...options, existingOnly: true }); },
     another() { const value = createDailyStore({ ...options, existingOnly: true }); otherStores.push(value); return value; },
   };
@@ -138,7 +148,7 @@ test("simultaneous finalizations read the cycle under the SQLite write lock", { 
       const { createDailyStore } = require(p.modulePath);
       const store = createDailyStore({ filename: p.filename, existingOnly: true, clock: () => p.now });
       parentPort.postMessage('ready'); Atomics.wait(new Int32Array(p.barrier),0,0);
-      try { store.updateScores({ roomId:p.roomId,final:true,pointsByPlayerId:{} }); parentPort.postMessage('finished'); }
+      try { store.updateScores({ roomId:p.roomId,final:true,pointsByPlayerId:{"1":0,"2":0} }); parentPort.postMessage('finished'); }
       catch(error) { parentPort.postMessage(error.message); }
       finally { store.close(); }
     `, { eval: true, workerData: { barrier, now: start + 60 * minute, roomId, filename: f.filename,

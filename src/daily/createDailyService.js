@@ -92,7 +92,8 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     const today = slateOptions[0];
     const practiceSlate = { date: today.date, firstGameAt: today.firstGameAt,
       status: today.firstGameAt === null ? today.status : "available" };
-    return { rooms, slate, slateOptions, practiceSlate, slateUnavailable: !slate && slateOptions.some(option => option.status === "unavailable") };
+    const creationDefaults = actor?.id ? existing()?.creationDefaults({ actor }) ?? { date: vancouverDate(clock()), ordinal: 1 } : null;
+    return { rooms, slate, slateOptions, practiceSlate, creationDefaults, slateUnavailable: !slate && slateOptions.some(option => option.status === "unavailable") };
   }
   async function selectRoomDate(requested, legacyStart, format) {
     const today = vancouverDate(clock());
@@ -118,19 +119,19 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     return option.date;
   }
   async function create({ actor, input, requestId }) {
-    const { name, capacity, slateDate, auctionStartsAt, mode = "scheduled", capBonusRatePercent } = input || {};
+    const { name, capacity, slateDate, auctionStartsAt, mode = "scheduled", capBonusRatePercent, nameIsDefault = false } = input || {};
     const auctionFormat = validateAuctionFormat(input?.auctionFormat);
     const allowSpectatorChat = spectatorChatSetting(input?.allowSpectatorChat);
     const capSavingsBonus = input?.capSavingsBonus;
     capBonusBasisPoints(capBonusRatePercent, capSavingsBonus);
     const scheduledStartsAt = parseAuctionStart(auctionStartsAt, auctionFormat);
     if (!["scheduled", "practice"].includes(mode)) fail(400, "DAILY_MODE_INVALID", "Choose a scheduled or practice room.");
-    if (typeof name !== "string" || !name.trim() || name.trim().length > 60 || !Number.isSafeInteger(capacity) || capacity < 1 ||
+    if (typeof name !== "string" || !name.trim() || name.trim().length > 60 || typeof nameIsDefault !== "boolean" || !Number.isSafeInteger(capacity) || capacity < 1 ||
       (slateDate !== undefined && (typeof slateDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(slateDate)))) {
       fail(400, "DAILY_INPUT_INVALID", "Enter a room name (up to 60 characters) and a positive number of seats.");
     }
     if (mode === "practice" && scheduledStartsAt !== undefined) fail(400, "DAILY_START_INVALID", "Practice auctions start immediately.");
-    const request = { actor, name, capacity, slateDate, requestId, mode, scheduledStartsAt, allowSpectatorChat, capSavingsBonus, auctionFormat, capBonusRatePercent };
+    const request = { actor, name, nameIsDefault, capacity, slateDate, requestId, mode, scheduledStartsAt, allowSpectatorChat, capSavingsBonus, auctionFormat, capBonusRatePercent };
     const replay = requestId && existing()?.replayCreate(request);
     if (replay) return { room: replay };
     const practice = mode === "practice";
@@ -169,19 +170,22 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     for (const reminder of current.listDuePushNotifications()) {
       if (stopped) return;
       if (reminder.expiresAtMs <= clock()) continue;
+      if (!current.isPushNotificationEnabled(reminder.userId, reminder.category)) continue;
       try {
         const targets = subscriptions(reminder.userId, clock());
         const payload = { title: "Hundo Daily · " + reminder.title, body: reminder.messageData.roomName,
           url: "/daily/rooms/" + encodeURIComponent(reminder.roomId),
           tag: "daily:" + require("node:crypto").createHash("sha256").update(reminder.id).digest("hex") };
         const results = await Promise.allSettled(targets.map(async device => {
-          if (current.pushTargetDelivered(reminder, device)) return;
+          if (current.pushTargetDelivered(reminder, device)) return true;
+          if (stopped || !current.isPushNotificationEnabled(reminder.userId, reminder.category)) return false;
           try { await push.send(device, payload, Math.max(0, Math.floor((reminder.expiresAtMs - clock()) / 1000))); }
           catch (error) { if (![404, 410].includes(error?.statusCode)) throw error; }
           if (!stopped) current.markPushTargetDelivered(reminder, device);
+          return true;
         }));
         // Gone endpoints are terminal. Other failures are retried under the same browser notification tag.
-        if (!stopped && targets.length && results.every(r => r.status === "fulfilled" || [404, 410].includes(r.reason?.statusCode))) {
+        if (!stopped && targets.length && results.every(r => r.status === "fulfilled" && r.value === true)) {
           current.markPushNotificationSent(reminder);
         }
       } catch { logFailure("reminder"); }
@@ -250,6 +254,10 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     if (stopped) return;
     const current = existing();
     if (!current) return;
+    // A result needs two managers with signed players. Resolve this locally before
+    // alerts or provider work, including when NHL statistics are unavailable.
+    current.settleUncontestedRooms?.();
+    for (const roomId of current.voidInsufficientParticipationRooms()) publishChatChange(roomId);
     // Only newly created rooms carry lifecycle counter markers; legacy room data is unchanged.
     try { current.captureAnalyticsStarts?.(); } catch { logFailure("aggregate_analytics"); }
     // Persist due notices on every tick, including while NHL/push work is still pending.

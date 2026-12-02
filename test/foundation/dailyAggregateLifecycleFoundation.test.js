@@ -53,14 +53,34 @@ test("practice creation starts immediately; finish and close retries cannot dupl
   assert.equal(count(value, "room.created.practice"), 1);
   assert.equal(count(value, "room.started.practice"), 1);
   assert.equal(count(value, "room.seats_at_start.practice"), 1);
+  value.store.joinRoom({ roomId: room.id, actor: guest });
   value.store.bid({ roomId: room.id, actor: host, playerId: "1", amount: 3 });
+  value.store.bid({ roomId: room.id, actor: guest, playerId: "2", amount: 1 });
   value.at(PUCK - 15 * MINUTE);
-  value.store.updateScores({ roomId: room.id, pointsByPlayerId: { 1: 100 }, final: true });
-  value.store.updateScores({ roomId: room.id, pointsByPlayerId: { 1: 100 }, final: true });
+  value.store.updateScores({ roomId: room.id, pointsByPlayerId: { 1: 100, 2: 0 }, final: true });
+  value.store.updateScores({ roomId: room.id, pointsByPlayerId: { 1: 100, 2: 0 }, final: true });
   value.store.closeRoom({ roomId: room.id, actor: host });
   value.store.closeRoom({ roomId: room.id, actor: admin });
   assert.equal(count(value, "room.completed.practice"), 1);
   assert.equal(count(value, "room.cancelled.practice"), 0);
+});
+
+test("uncontested rooms count as cancelled once, never completed", t => {
+  for (const mode of ["scheduled", "practice"]) {
+    const value = fixture(t);
+    const room = value.create({ mode });
+    value.at(mode === "practice" ? PUCK - 45 * MINUTE : PUCK - 30 * MINUTE);
+    if (mode === "practice") value.store.bid({ roomId: room.id, actor: host, playerId: "1", amount: 1 });
+    else assert.throws(() => value.store.bid({ roomId: room.id, actor: host, playerId: "1", amount: 1 }), { code: "DAILY_AUCTION_INACTIVE" });
+    value.at(PUCK);
+    value.store.updateScores({ roomId: room.id, pointsByPlayerId: { 1: 100 }, final: true });
+    value.store.updateScores({ roomId: room.id, pointsByPlayerId: { 1: 100 }, final: true });
+    assert.equal(value.store.getRoom({ roomId: room.id, actor: host }).phase, "void");
+    value.store.closeRoom({ roomId: room.id, actor: host });
+    value.store.closeRoom({ roomId: room.id, actor: admin });
+    assert.equal(count(value, "room.completed." + mode), 0);
+    assert.equal(count(value, "room.cancelled." + mode), 1);
+  }
 });
 
 test("cancellation counts once while invalid actions and unavailable analytics cannot break gameplay", t => {
@@ -85,6 +105,7 @@ test("legacy rooms created without instrumentation remain untouched and emit no 
   const filename = path.join(directory, "daily.sqlite3");
   const legacy = createDailyStore({ filename, clock: () => PUCK - 45 * MINUTE });
   const room = legacy.createRoom({ actor: host, name: "Legacy", capacity: 2, slate });
+  legacy.joinRoom({ roomId: room.id, actor: guest });
   legacy.close();
   const events = [];
   const instrumented = createDailyStore({ filename, clock: () => PUCK - 29 * MINUTE, recordAggregateMetrics: batch => events.push(...batch) });

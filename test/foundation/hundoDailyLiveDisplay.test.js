@@ -33,10 +33,11 @@ function report(values, ids = [], final = false) {
     statsStatus: ids.length === 2 ? "collected" : "partial", gamesCollected: ids.length, gamesExpected: 2, collectedGameIds: ids }])) };
 }
 function setup(t, mode = "scheduled") {
-  let now = mode === "practice" ? puck + 75 * minute : puck - 30 * minute;
+  let now = mode === "practice" ? puck + 75 * minute : puck - 30 * minute - 1;
   const store = createDailyStore({ filename: ":memory:", clock: () => now }); t.after(() => store.close());
   const room = store.createRoom({ actor: host, name: "Live", capacity: 2, mode, slate });
   store.joinRoom({ actor: guest, roomId: room.id });
+  if (mode !== "practice") now++;
   for (const player of slate.players) store.bid({ actor: player.id === "3" ? guest : host, roomId: room.id,
     playerId: player.id, amount: Number(player.id) + 4 });
   const clock = value => { now = value; };
@@ -203,7 +204,7 @@ test("stale replacement snapshots stay labelled and corrections can reduce provi
 test("live member and spectator reads do not fetch, write the Daily sidecar or bypass authentication", async t => {
   const directory = fs.mkdtempSync(path.join(__dirname, ".daily-live-"));
   const filename = path.join(directory, "daily.sqlite");
-  let now = puck - 30 * minute, scoreCalls = 0, cacheReads = 0;
+  let now = puck - 30 * minute - 1, scoreCalls = 0, cacheReads = 0;
   const daily = createDailyService({ filename, clock: () => now,
     feed: { getSchedule: async () => slate, getSlate: async () => slate,
       getScores: async () => { scoreCalls++; return report(first, [slate.games[0].id]); } },
@@ -211,7 +212,11 @@ test("live member and spectator reads do not fetch, write the Daily sidecar or b
   let observer;
   t.after(() => { daily.close(); observer?.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   const { room } = await daily.create({ actor: host, input: { name: "Read only", capacity: 2, slateDate: slate.date } });
+  const rival = { id: "rival", name: "Rival" };
+  daily.join({ actor: rival, roomId: room.id });
+  now++;
   await daily.bid({ actor: host, roomId: room.id, input: { playerId: "1", amount: 5 } });
+  await daily.bid({ actor: rival, roomId: room.id, input: { playerId: "3", amount: 1 } });
   now = puck;
   observer = new DatabaseSync(filename);
   const before = observer.prepare("SELECT * FROM rooms").all();

@@ -1,7 +1,7 @@
 "use strict";
 
-const { MINUTE, auctionStart, summary, reject } = require("./dailyRoom");
-const DEFAULT_DAILY_PREFERENCES = Object.freeze({ enabled: true, reminder: true, start: true, idle: true, end: true, win: true, roomCreated: true });
+const { MINUTE, auctionStart, summary, reject, insufficientParticipationAt } = require("./dailyRoom");
+const DEFAULT_DAILY_PREFERENCES = Object.freeze({ enabled: false, reminder: true, start: true, idle: true, end: true, win: true, roomCreated: true });
 function validateDailyPreferences(input) {
   const value = input?.preferences;
   if (!value || Array.isArray(value) ||
@@ -14,7 +14,7 @@ function validateDailyPreferences(input) {
 }
 
 function dailyNotices(room, now) {
-  if (room.void) return [];
+  if (room.void || insufficientParticipationAt(room, now) !== null) return [];
   const start = auctionStart(room), view = summary(room, null, now), end = Date.parse(view.auctionEndsAt);
   const notices = [];
   const add = (member, category, type, at, expiresAtMs, title, extra = {}) => {

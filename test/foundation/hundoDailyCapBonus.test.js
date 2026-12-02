@@ -36,9 +36,10 @@ test("legacy, zero and negative teams never receive invented points or an extra 
   for (const spent of [-1, 101, 1.5, NaN]) assert.throws(() => dailyTeamScore(bonusRule, 3000, spent));
 });
 
-function createDraft(store, mode, requestId = mode, capSavingsBonus) {
+function createDraft(store, mode, requestId = mode, capSavingsBonus, startBidding = () => {}) {
   const room = store.createRoom({ actor: actors[0], name: "Bonus room", capacity: 3, slate, mode, requestId, capSavingsBonus });
   for (const actor of actors.slice(1)) store.joinRoom({ actor, roomId: room.id });
+  startBidding();
   for (const [index, actor] of actors.entries()) {
     for (let slot = 0; slot < 7; slot++) store.bid({ roomId: room.id, actor, playerId: `${index}-${slot}`,
       amount: slot === 0 ? [94, 54, 24][index] : 1 });
@@ -48,10 +49,10 @@ function createDraft(store, mode, requestId = mode, capSavingsBonus) {
 
 test("new scheduled and practice rooms settle on adjusted totals and winner notifications use the same score", t => {
   for (const mode of ["scheduled", "practice"]) {
-    let now = puck - 30 * minute;
+    let now = puck - 30 * minute - 1;
     const store = createDailyStore({ filename: ":memory:", clock: () => now });
     t.after(() => store.close());
-    const room = createDraft(store, mode);
+    const room = createDraft(store, mode, mode, undefined, () => now++);
     assert.equal(room.scoringVersion, CAP_SAVINGS_VERSION);
     assert.equal(room.capBonusRatePercent, 0.25);
     now += 2 * minute;
@@ -73,10 +74,10 @@ test("new scheduled and practice rooms settle on adjusted totals and winner noti
 test("room rule survives restart and creation retries cannot upgrade old rooms or change new rules", t => {
   const directory = fs.mkdtempSync(path.join(__dirname, ".daily-cap-"));
   const filename = path.join(directory, "daily.sqlite");
-  let now = puck - 30 * minute;
+  let now = puck - 30 * minute - 1;
   let store = createDailyStore({ filename, clock: () => now });
   t.after(() => { store.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  const old = createDraft(store, "scheduled", "old");
+  const old = createDraft(store, "scheduled", "old", undefined, () => now++);
   const newRoom = store.createRoom({ actor: actors[0], name: "New", capacity: 1, slate, requestId: "new" });
   const offRoom = store.createRoom({ actor: actors[0], name: "Off", capacity: 1, slate, requestId: "off", capSavingsBonus: false });
   store.close();
@@ -114,9 +115,9 @@ test("room rule survives restart and creation retries cannot upgrade old rooms o
 
 test("commissioner can disable the bonus for scheduled and practice rooms including final winners", t => {
   for(const mode of ['scheduled','practice']) {
-    let now=puck-30*minute;
+    let now=puck-30*minute-1;
     const store=createDailyStore({filename:':memory:',clock:()=>now}); t.after(()=>store.close());
-    const room=createDraft(store,mode,mode,false);
+    const room=createDraft(store,mode,mode,false,()=>now++);
     assert.equal(room.capBonusRatePercent,0);
     assert.equal(store.listRooms({actor:actors[0]}).find(r=>r.id===room.id).capBonusRatePercent,0);
     assert.throws(()=>store.createRoom({actor:actors[0],name:'Bonus room',capacity:3,slate,mode,requestId:mode,capSavingsBonus:true}),{code:'DAILY_CREATE_CONFLICT'});

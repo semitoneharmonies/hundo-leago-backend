@@ -5,8 +5,12 @@ const { emptyScoringStats } = require("../../src/domain/statistics/expandedScori
 
 const minute = 60_000;
 const host = { id: "h", name: "Host" };
+const guest = { id: "g", name: "Guest" };
 const puckDrop = Date.parse("2026-11-17T03:00:00Z");
-const players = [{ id: "12", name: "Test Player", team: "VAN", position: "LW", opponent: "NYR" }];
+const players = [
+  { id: "12", name: "Test Player", team: "VAN", position: "LW", opponent: "NYR" },
+  { id: "13", name: "Guest Player", team: "VAN", position: "RW", opponent: "NYR" },
+];
 const slate = { date: "2026-11-16", firstGameAt: puckDrop, games: [], players };
 const input = { name: "Daily Test", capacity: 4, slateDate: slate.date };
 
@@ -16,9 +20,13 @@ test("newly opened Daily stores use original win evidence for read-only banner e
   const daily = createDailyService({ filename: ":memory:", clock: () => now,
     firstWinAnnouncementAt: () => firstAnnouncement,
     feed: { getSchedule: async () => slate, getSlate: async () => slate,
-      getScores: async () => ({ final: true, pointsByPlayerId: {} }) } });
+      getScores: async () => ({ final: true, pointsByPlayerId: { "12": 100, "13": 0 } }) } });
   t.after(() => daily.close());
   const { room } = await daily.create({ actor: host, input });
+  daily.join({ actor: guest, roomId: room.id });
+  now = puckDrop - 30 * minute;
+  await daily.bid({ actor: host, roomId: room.id, input: { playerId: "12", amount: 1 } });
+  await daily.bid({ actor: guest, roomId: room.id, input: { playerId: "13", amount: 1 } });
   now = puckDrop + 60 * minute;
   await daily.runMaintenance();
   const saved = daily.historyRoom({ actor: host, roomId: room.id });
@@ -28,7 +36,7 @@ test("newly opened Daily stores use original win evidence for read-only banner e
   assert.deepEqual(daily.historyRoom({ actor: host, roomId: room.id }), saved);
 });
 
-test("today and tomorrow each create a room with its own Vancouver slate, reminder and auction deadline", async t => {
+test("today and tomorrow keep their own slate, reminder and deadline, then void without awards", async t => {
   let now = puckDrop - 45 * minute;
   const tomorrow = { ...slate, date: "2026-11-17", firstGameAt: Date.parse("2026-11-18T02:00:00Z"),
     players: [{ ...players[0], id: "27", name: "Tomorrow Skater" }] };
@@ -48,14 +56,16 @@ test("today and tomorrow each create a room with its own Vancouver slate, remind
   now = puckDrop - 40 * minute;
   assert.deepEqual(daily.reminders({ actor: host }).reminders.map(r => r.roomId), [first.id]);
   now = puckDrop;
-  assert.equal(daily.room({ actor: host, roomId: first.id }).room.phase, "locked");
+  assert.equal(daily.room({ actor: host, roomId: first.id }).room.phase, "void");
+  assert.equal(daily.room({ actor: host, roomId: first.id }).room.voidReason, "insufficient_participation");
   assert.equal(daily.room({ actor: host, roomId: second.id }).room.phase, "waiting");
   now = tomorrow.firstGameAt - 40 * minute;
   assert.deepEqual(daily.reminders({ actor: host }).reminders.map(r => r.roomId), [second.id]);
   now += 10 * minute;
-  assert.equal(daily.room({ actor: host, roomId: second.id }).room.phase, "auction");
+  assert.equal(daily.room({ actor: host, roomId: second.id }).room.phase, "void");
   now = tomorrow.firstGameAt;
-  assert.equal(daily.room({ actor: host, roomId: second.id }).room.phase, "locked");
+  assert.equal(daily.room({ actor: host, roomId: second.id }).room.phase, "void");
+  assert.equal(daily.room({ actor: host, roomId: second.id }).room.voidReason, "insufficient_participation");
 });
 
 test("an empty tomorrow cannot create a different day's room and old next-game requests still work", async t => {
@@ -125,7 +135,7 @@ test("practice uses today's full NHL slate after puck drop with its own immediat
     async getScores(original) {
       assert.deepEqual(original, slate);
       scoreCalls++;
-      return { final: true, pointsByPlayerId: { "12": 452 } };
+      return { final: true, pointsByPlayerId: { "12": 452, "13": 0 } };
     },
   } });
   t.after(() => daily.close());
@@ -143,8 +153,10 @@ test("practice uses today's full NHL slate after puck drop with its own immediat
   assert.equal(Date.parse(room.firstGameAt), puckDrop);
   assert.equal(Date.parse(room.auctionStartsAt), now);
   assert.equal(Date.parse(room.auctionEndsAt), now + 30 * minute);
+  daily.join({ actor: guest, roomId: room.id });
   outage = true;
   await daily.bid({ ...request, input: { playerId: "12", amount: 29 } });
+  await daily.bid({ actor: guest, roomId: room.id, input: { playerId: "13", amount: 1 } });
   await daily.runMaintenance();
   assert.equal(scoreCalls, 0);
   assert.deepEqual(daily.reminders(request).reminders, []);
@@ -204,22 +216,30 @@ test("background maintenance retries a failed push and a missing score, then pre
     push: { available: true, async send() { if (++attempts === 1) throw Error("offline"); } },
     feed: { getSchedule: async () => slate, getSlate: async () => slate, async getScores() {
       if (++scoreCalls === 1) throw Error("incomplete");
-      return { final: true, pointsByPlayerId: { "12": -45 }, playerStatsById: { "12": {
+      return { final: true, pointsByPlayerId: { "12": -45, "13": -200 }, playerStatsById: { "12": {
         scoringStats: { ...emptyScoringStats(), primaryAssists: 1, giveaways: 27 },
+        statsStatus: "collected", gamesCollected: 1, gamesExpected: 1,
+      }, "13": {
+        scoringStats: { ...emptyScoringStats(), giveaways: 20 },
         statsStatus: "collected", gamesCollected: 1, gamesExpected: 1,
       } } };
     } },
   });
   t.after(() => daily.close());
   const { room } = await daily.create({ actor: host, input });
+  daily.updateNotificationSettings({ actor: host, input: { preferences: {
+    ...require("../../src/daily/dailyNotifications").DEFAULT_DAILY_PREFERENCES, enabled: true,
+  } } });
   const request = { actor: host, roomId: room.id };
   await daily.runMaintenance();
   await daily.runMaintenance();
   await daily.runMaintenance();
   assert.equal(attempts, 2);
   assert.equal(daily.reminders(request).reminders.length, 1);
+  daily.join({ actor: guest, roomId: room.id });
   now += 10 * minute;
   await daily.bid({ ...request, input: { playerId: "12", amount: 3 } });
+  await daily.bid({ actor: guest, roomId: room.id, input: { playerId: "13", amount: 1 } });
   now = puckDrop;
   await daily.runMaintenance();
   assert.equal(daily.room(request).room.phase, "locked");
@@ -231,10 +251,11 @@ test("background maintenance retries a failed push and a missing score, then pre
   assert.equal(scoreCalls, 2);
 });
 
-test("maintenance scores a full practice roster before its time limit and only finishes on final NHL stats", async t => {
+test("maintenance scores two full practice rosters before the time limit and only finishes on final NHL stats", async t => {
   let now = puckDrop + 75 * minute;
   let scoreCalls = 0, final = false;
-  const fullSlate = { ...slate, players: ["F", "F", "F", "D", "D", "F", "F"].map((position, index) => ({
+  const positions = ["F", "F", "F", "D", "D", "F", "F"];
+  const fullSlate = { ...slate, players: [...positions, ...positions].map((position, index) => ({
     ...players[0], id: String(index), name: "Skater " + index, position,
   })) };
   const daily = createDailyService({ filename: ":memory:", clock: () => now, feed: {
@@ -242,20 +263,21 @@ test("maintenance scores a full practice roster before its time limit and only f
     async getScores(original) {
       assert.deepEqual(original, fullSlate);
       scoreCalls++;
-      return { final, pointsByPlayerId: Object.fromEntries(fullSlate.players.map(player => [player.id, 100])) };
+      return { final, pointsByPlayerId: Object.fromEntries(fullSlate.players.map((player, index) => [player.id, index < 7 ? 100 : 50])) };
     },
   } });
   t.after(() => daily.close());
   const { room } = await daily.create({ actor: host, input: { ...input, mode: "practice" } });
   const request = { actor: host, roomId: room.id };
-  for (const player of fullSlate.players) await daily.bid({ ...request, input: { playerId: player.id, amount: 1 } });
-  await daily.runMaintenance();
-  assert.equal(scoreCalls, 0);
-  now += 2 * minute;
+  daily.join({ actor: guest, roomId: room.id });
+  for (const [index, player] of fullSlate.players.entries()) {
+    await daily.bid({ actor: index < 7 ? host : guest, roomId: room.id, input: { playerId: player.id, amount: 1 } });
+  }
   await daily.runMaintenance();
   const locked = daily.room(request).room;
   assert.equal(scoreCalls, 1);
   assert.equal(locked.phase, "locked");
+  assert.deepEqual(locked.members.map(member => member.roster.length), [7, 7]);
   assert.equal(locked.members[0].hockeyPoints, 7);
   assert.equal(locked.members[0].points, 8.63);
   assert.deepEqual(locked.winners, []);

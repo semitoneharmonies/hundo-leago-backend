@@ -180,6 +180,7 @@ test("legacy and unknown-version rooms remain classic and reads or create replay
   const inputs = [undefined, "future-rule"].map((version, index) => ({ actor: host, name: `Old ${index}`,
     capacity: 3, slate, requestId: `old-${index}`, version }));
   const rooms = inputs.map(input => store.createRoom(input));
+  rooms.forEach(room => store.joinRoom({ actor: guest, roomId: room.id }));
   store.close();
   const db = new DatabaseSync(file);
   t.after(() => { store.close(); db.close(); });
@@ -232,6 +233,8 @@ test("waiting schedule changes select the clock, then accepted nominations freez
 
 test("the final horn clips a lot without changing its frozen minimum", t => {
   const f = fixture(t);
+  f.at(start);
+  f.bid(host, 2, 1);
   f.at(puck - 30_000);
   assert.equal(f.view().nominationMinimum, 30);
   f.bid(host, 1, 30);
@@ -275,6 +278,7 @@ test("server time after an asynchronous schedule check determines the accepted m
   t.after(() => service.close());
   const { room } = await service.create({ actor: host, input: { name: "Clock boundary", capacity: 2,
     slateDate: slate.date, auctionStartsAt: new Date(start).toISOString() } });
+  service.join({ actor: guest, roomId: room.id });
   crossing = true; now = start + 59_999;
   await assert.rejects(service.bid({ actor: host, roomId: room.id,
     input: { playerId: "1", amount: 1, nominatedAt: start, timestamp: start } }), { code: "DAILY_BID_MINIMUM" });

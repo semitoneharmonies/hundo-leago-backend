@@ -16,12 +16,12 @@ const players = Array.from({ length: 28 }, (_, index) => ({ id: String(index), n
 const slate = { date: "2026-11-30", firstGameAt: puck, games: [], players };
 
 function fixture(t, { mode = "scheduled", auctionFormat = "standard", filename = ":memory:", metrics } = {}) {
-  let now = start;
+  let now = mode === "practice" ? start : start - minute;
   const store = createDailyStore({ filename, clock: () => now, recordAggregateMetrics: metrics });
   t.after(() => store.close());
   const room = store.createRoom({ actor: host, name: "Early close", capacity: 4, slate, mode, auctionFormat });
   return { store, room, at: value => { now = value; },
-    join: actor => store.joinRoom({ roomId: room.id, actor }),
+    join: actor => { const joined = store.joinRoom({ roomId: room.id, actor }); now = Math.max(now, start); return joined; },
     bid: (actor, playerId, amount) => store.bid({ roomId: room.id, actor, playerId: String(playerId), amount }),
     view: () => store.getRoom({ roomId: room.id, actor: host }) };
 }
@@ -47,6 +47,7 @@ test("a full manager and an unaffordable manager close exactly after the last lo
 
 test("the exact rising-floor crossing ends a settled room and stays fixed across later polls", t => {
   const f = fixture(t);
+  f.join(guest); f.bid(guest, 7, 90);
   f.bid(host, 0, 90); // $10 remains; five other empty slots reserve $5, leaving a legal $5 bid.
   f.at(start + 5 * minute - 1);
   assert.equal(f.view().phase, "auction");
@@ -66,7 +67,7 @@ test("the exact rising-floor crossing ends a settled room and stays fixed across
   assert.equal(f.view().auctionEndsAt, end, "a schedule change cannot reopen the auction");
 });
 
-test("an older cheap active lot stays bid-able after everyone loses affordability for new nominations", t => {
+test("an older cheap lot accepts a final legal bid, then settles when all bids are binding and uncontested", t => {
   const f = fixture(t); f.join(guest);
   f.bid(host, 0, 93); f.bid(guest, 7, 93);
   f.at(start + 50_000); f.bid(guest, 8, 1);
@@ -76,14 +77,12 @@ test("an older cheap active lot stays bid-able after everyone loses affordabilit
   assert.deepEqual(f.store.listScoringRooms(), []);
   assert.throws(() => f.bid(host, 1, 3), { code: "DAILY_CAP_LIMIT" });
   const accepted = f.bid(host, 8, 1);
-  assert.equal(accepted.auctions[0].minimumBid, 1);
-  assert.equal(accepted.auctions[0].bidCount, 2);
-  f.at(start + 170_000 - 1);
-  assert.equal(f.view().phase, "auction");
+  assert.equal(accepted.phase, "locked");
+  assert.deepEqual(accepted.auctions, []);
   f.at(start + 170_000);
   const closed = f.view();
   assert.equal(closed.phase, "locked");
-  assert.equal(closed.auctionEndsAt, new Date(start + 170_000).toISOString());
+  assert.equal(closed.auctionEndsAt, new Date(start + 140_000).toISOString());
   assert.deepEqual(closed.members.map(member => [member.spent, member.roster.length]), [[93, 1], [94, 2]]);
 });
 
@@ -99,7 +98,7 @@ test("losing reservations release cap, and one affordable manager keeps the room
 });
 
 test("pool or position exhaustion does not substitute for cap affordability", t => {
-  const f = fixture(t);
+  const f = fixture(t); f.join(guest);
   for (const id of [0, 1, 2, 5, 6]) f.bid(host, id, 1);
   f.at(start + 2 * minute);
   assert.equal(f.view().bidLimits.F.maxAmount, 0);
@@ -113,14 +112,15 @@ test("pool or position exhaustion does not substitute for cap affordability", t 
 
 test("Rapid and practice use their actual start and settle without waiting for the natural deadline", t => {
   const f = fixture(t, { mode: "practice", auctionFormat: "rapid" });
+  f.join(guest); f.bid(guest, 7, 92);
   f.bid(host, 0, 92); // $3 is legal after the remaining-slot reserve.
   f.at(start + minute);
   assert.equal(f.view().phase, "auction");
-  f.at(start + 3 * minute - 1);
+  f.at(start + 1.5 * minute - 1);
   assert.equal(f.view().phase, "auction");
-  f.at(start + 3 * minute);
+  f.at(start + 1.5 * minute);
   assert.equal(f.view().phase, "locked");
-  assert.equal(f.view().auctionEndsAt, new Date(start + 3 * minute).toISOString());
+  assert.equal(f.view().auctionEndsAt, new Date(start + 1.5 * minute).toISOString());
   assert.equal(f.store.listScoringRooms()[0].id, f.room.id);
 });
 
@@ -141,6 +141,7 @@ test("legacy unfinished GETs are read-only; normal finalization persists the exa
   const directory = fs.mkdtempSync(path.join(process.env.TEMP, "daily-early-close-"));
   const filename = path.join(directory, "daily.sqlite");
   const f = fixture(t, { filename });
+  f.join(guest); f.bid(guest, 7, 90);
   f.bid(host, 0, 90);
   f.at(start + 9 * minute);
   const inspection = new DatabaseSync(filename, { readOnly: true });
@@ -153,7 +154,7 @@ test("legacy unfinished GETs are read-only; normal finalization persists the exa
   assert.equal(f.view().auctionEndsAt, new Date(start + 5 * minute).toISOString());
   f.store.listRooms({ actor: host }); f.store.listScoringRooms(); f.store.listDueNotifications();
   assert.deepEqual(rows(), before, "observing the new rule never migrates an unfinished room");
-  f.store.updateScores({ roomId: f.room.id, pointsByPlayerId: { "0": 100 }, final: true });
+  f.store.updateScores({ roomId: f.room.id, pointsByPlayerId: { "0": 100, "7": 0 }, final: true });
   const finalized = rows();
   assert.equal(JSON.parse(finalized[0].info).earlyClosureAt, start + 5 * minute);
   assert.equal(f.view().phase, "finished");
@@ -164,15 +165,18 @@ test("legacy unfinished GETs are read-only; normal finalization persists the exa
   assert.deepEqual(rows(), finalized);
 });
 
-test("maintenance sends one early end notice and only final NHL scores complete analytics and winners", async t => {
-  let now = start, final = false;
+test("maintenance sends one early end notice per manager and only final NHL scores complete analytics and winners", async t => {
+  let now = start - minute, final = false;
   const notices = [], metrics = [], scoreCalls = [];
   const daily = createDailyService({ filename: ":memory:", clock: () => now,
     notify: notice => notices.push(notice), recordAggregateMetrics: events => metrics.push(...events),
     feed: { getSchedule: async () => slate, getSlate: async () => slate,
-      getScores: async original => { scoreCalls.push(original); return { final, pointsByPlayerId: { "0": 100 } }; } } });
+      getScores: async original => { scoreCalls.push(original); return { final, pointsByPlayerId: { "0": 100, "7": 0 } }; } } });
   t.after(() => daily.close());
-  const { room } = await daily.create({ actor: host, input: { name: "Early maintenance", capacity: 1, slateDate: slate.date } });
+  const { room } = await daily.create({ actor: host, input: { name: "Early maintenance", capacity: 2, slateDate: slate.date } });
+  daily.join({ actor: guest, roomId: room.id });
+  now = start;
+  await daily.bid({ actor: guest, roomId: room.id, input: { playerId: "7", amount: 90 } });
   await daily.bid({ actor: host, roomId: room.id, input: { playerId: "0", amount: 90 } });
   now = start + 5 * minute;
   await daily.runMaintenance(); await daily.runMaintenance();
@@ -180,7 +184,7 @@ test("maintenance sends one early end notice and only final NHL scores complete 
   assert.equal(read().phase, "locked");
   assert.deepEqual(read().winners, []);
   assert.equal(scoreCalls.length, 1);
-  assert.equal(notices.filter(notice => notice.category === "end").length, 1);
+  assert.equal(notices.filter(notice => notice.category === "end").length, 2);
   assert.equal(notices.find(notice => notice.category === "end").createdAtMs, now);
   assert.equal(metrics.filter(row => row.metric === "room.completed.scheduled").length, 0);
   final = true; now += minute;

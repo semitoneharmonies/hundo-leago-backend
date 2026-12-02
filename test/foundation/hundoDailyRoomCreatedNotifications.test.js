@@ -23,10 +23,11 @@ function fixture(t) {
   return { filename: path.join(directory, "daily.sqlite"), keep: resource => { resources.push(resource); return resource; } };
 }
 
-test("room-created push defaults on without writes, while legacy saves and restarts preserve an explicit opt-out", t => {
+test("room-created category defaults on but the Daily master requires opt-in; saved choices survive restart", t => {
   const f = fixture(t);
   let service = f.keep(createDailyService({ filename: f.filename, clock: () => created }));
   assert.equal(service.notificationSettings({ actor: observer }).preferences.roomCreated, true);
+  assert.equal(service.notificationSettings({ actor: observer }).preferences.enabled, false);
   assert.equal(fs.existsSync(f.filename), false, "A settings GET cannot create the Daily sidecar");
   const { roomCreated: ignored, ...legacy } = DEFAULT_DAILY_PREFERENCES;
   service.updateNotificationSettings({ actor: observer, input: { preferences: { ...legacy, roomCreated: false } } });
@@ -51,6 +52,7 @@ test("room-created push defaults on without writes, while legacy saves and resta
 test("new rooms notify other accounts without membership, freeze the audience on creation and keep recipient IDs private", t => {
   const f = fixture(t); let recipients = [host.id, observer.id, observer.id, "another"];
   const store = f.keep(createDailyStore({ filename: f.filename, clock: () => created, roomCreatedRecipients: () => recipients }));
+  for (const id of [observer.id, "another"]) store.updateNotificationSettings({ actor: { id, name: id }, input: { preferences: { ...DEFAULT_DAILY_PREFERENCES, enabled: true } } });
   const room = store.createRoom(request);
   assert.deepEqual(room.members.map(member => member.id), [host.id]);
   assert.deepEqual(createdNotices(store).map(notice => notice.userId), [observer.id, "another"]);
@@ -129,6 +131,7 @@ test("failed inbox and spectator devices retry after restart without resending s
     push: { available: true, send: async (device, payload) => { pushes.push({ endpoint: device.endpoint, payload }); if (fail && device.endpoint === "retry") throw Error("offline"); } },
   };
   let service = f.keep(createDailyService(options));
+  service.updateNotificationSettings({ actor: observer, input: { preferences: { ...DEFAULT_DAILY_PREFERENCES, enabled: true } } });
   const { room } = await service.create({ actor: host, input, requestId: "once" });
   await service.runMaintenance(); service.close(); fail = false;
   service = f.keep(createDailyService(options));
@@ -141,17 +144,18 @@ test("failed inbox and spectator devices retry after restart without resending s
   assert.equal(inbox.length, 1); assert.equal(inbox[0].userId, observer.id);
 });
 
-test("existing subscribers receive new-room push by default; unsubscribed, Daily-muted and opted-out accounts do not", async t => {
-  const pushes = [], recipients = [observer.id, "unsubscribed", "muted", "opted-out"];
+test("only explicitly opted-in subscribers receive new-room push; subscription alone never opts Daily in", async t => {
+  const pushes = [], recipients = [observer.id, "unsubscribed", "muted", "opted-out", "missing-master"];
   const service = createDailyService({ filename: ":memory:", clock: () => created, roomCreatedRecipients: () => recipients,
     feed: { getSchedule: async () => slate, getSlate: async () => slate, getScores: async () => ({ final: false, pointsByPlayerId: {} }) },
     subscriptions: userId => userId === "unsubscribed" ? [] : [{ endpoint: userId }],
     push: { available: true, send: async device => { pushes.push(device.endpoint); } },
   });
   t.after(() => service.close());
+  for (const id of [observer.id, "unsubscribed"]) service.updateNotificationSettings({ actor: { id, name: id }, input: { preferences: { ...DEFAULT_DAILY_PREFERENCES, enabled: true } } });
   const { roomCreated: ignored, ...legacy } = DEFAULT_DAILY_PREFERENCES;
   service.updateNotificationSettings({ actor: { id: "muted", name: "Muted" }, input: { preferences: { ...legacy, enabled: false } } });
-  service.updateNotificationSettings({ actor: { id: "opted-out", name: "Opted out" }, input: { preferences: { ...DEFAULT_DAILY_PREFERENCES, roomCreated: false } } });
+  service.updateNotificationSettings({ actor: { id: "opted-out", name: "Opted out" }, input: { preferences: { ...DEFAULT_DAILY_PREFERENCES, enabled: true, roomCreated: false } } });
   await service.create({ actor: host, input });
   await service.runMaintenance(); await service.runMaintenance();
   assert.deepEqual(pushes, [observer.id]);

@@ -53,6 +53,7 @@ test("practice starts immediately after puck drop, locks on its own clock, and s
   hasCode(() => create({ mode: "scheduled" }), "DAILY_ROOM_LOCKED");
   store.joinRoom({ roomId, actor: guest });
   store.bid({ roomId, actor: guest, playerId: "1", amount: 8 });
+  store.bid({ roomId, actor: host, playerId: "7", amount: 1 });
   assert.deepEqual(store.listWaitingDates(), []);
   assert.deepEqual(store.listBiddingDates(), []);
   store.voidWaitingDate(slate.date);
@@ -70,7 +71,7 @@ test("practice starts immediately after puck drop, locks on its own clock, and s
   assert.equal(view().members[1].roster.length, 2);
   assert.deepEqual(store.listScoringRooms().find(entry => entry.id === roomId).slate, slate);
   hasCode(() => store.bid({ roomId, actor: host, playerId: "7", amount: 3 }), "DAILY_AUCTION_INACTIVE");
-  store.updateScores({ roomId, pointsByPlayerId: { 1: 354, 2: 0 }, final: true });
+  store.updateScores({ roomId, pointsByPlayerId: { 1: 354, 2: 0, 7: 0 }, final: true });
   assert.equal(view().members[1].hockeyPoints, 3.54);
   assert.deepEqual(view().winners.map(({ comment, ...winner }) => winner), [{ id: guest.id, name: guest.name, points: 4.09 }]);
 });
@@ -112,11 +113,12 @@ test("lobby, membership, capacity, multiple rooms and retry-safe creates", (t) =
 });
 
 test("worst-case cap and position checks admit seven simultaneous binding bids", (t) => {
-  const { bid, view, at } = setup(t);
+  const { bid, view, at, join } = setup(t);
+  join(guest);
   assert.deepEqual(view().bidLimits.F, { maxAmount: 94, reason: null });
   hasCode(() => bid(host, 1, 1), "DAILY_AUCTION_INACTIVE");
   at(starts);
-  hasCode(() => bid(guest, 1, 1), "DAILY_MEMBERSHIP_REQUIRED");
+  hasCode(() => bid(outsider, 1, 1), "DAILY_MEMBERSHIP_REQUIRED");
   hasCode(() => bid(host, 1, 95), "DAILY_CAP_LIMIT");
   hasCode(() => bid(host, 1, "4"), "DAILY_BID_AMOUNT");
   hasCode(() => bid(host, 1, 1.5), "DAILY_BID_AMOUNT");
@@ -133,13 +135,13 @@ test("worst-case cap and position checks admit seven simultaneous binding bids",
   at(starts + 2 * MINUTE);
   assert.equal(view().members[0].roster.length, 7);
   assert.equal(view().members[0].remainingCap, 93);
-  hasCode(() => bid(host, 9, 1), "DAILY_AUCTION_INACTIVE");
+  hasCode(() => bid(host, 9, 3), "DAILY_ROSTER_LIMIT");
 });
 
 for (const mode of ["scheduled", "practice"]) {
   test(`${mode} auction locks only after every joined manager signs seven players, then awaits final scores`, t => {
     const opened = mode === "practice" ? puck + 75 * MINUTE : starts;
-    let now = opened;
+    let now = mode === "practice" ? opened : opened - 1;
     const store = createDailyStore({ filename: ":memory:", clock: () => now });
     t.after(() => store.close());
     const guestPlayers = ["F", "F", "F", "D", "D", "F", "F"].map((position, index) => ({
@@ -149,6 +151,7 @@ for (const mode of ["scheduled", "practice"]) {
     const original = store.createRoom({ actor: host, name: "Early finish", capacity: 8, slate: fullSlate, mode });
     const roomId = original.id;
     store.joinRoom({ roomId, actor: guest });
+    now = opened;
     const bid = (actor, playerId, amount = 1) => store.bid({ roomId, actor, playerId, amount });
     const view = () => store.getRoom({ roomId, actor: host });
     for (const id of ["1", "2", "3", "4", "5", "7", "8"]) bid(host, id, 2);
@@ -162,9 +165,6 @@ for (const mode of ["scheduled", "practice"]) {
     assert.equal(view().phase, "auction");
     assert.deepEqual(store.listScoringRooms(), []);
     bid(guest, guestPlayers[6].id, 3);
-    now += 2 * MINUTE - 1;
-    assert.equal(view().phase, "auction");
-    now++;
     const locked = view();
     assert.equal(locked.phase, "locked");
     assert.equal(locked.auctionEndsAt, new Date(now).toISOString());
@@ -309,9 +309,11 @@ test("cancelled waiting slate announces no winner and can be closed", (t) => {
 });
 
 test("all games officially cancelled after bidding void the locked room without winners", (t) => {
-  const { store, roomId, at, bid, view } = setup(t);
+  const { store, roomId, at, bid, view, join } = setup(t);
+  join(guest);
   at(starts);
   bid(host, 1, 37);
+  bid(guest, 2, 1);
   const voidReport = { roomId, final: true, voided: true, pointsByPlayerId: {} };
   store.updateScores(voidReport);
   assert.equal(view().phase, "auction");
@@ -326,21 +328,23 @@ test("all games officially cancelled after bidding void the locked room without 
   assert.equal(store.listScoringRooms().length, 0);
 });
 
-test("a new first game pauses or shortens bidding, preserving existing bids, signs and player eligibility", (t) => {
-  const { store, roomId, at, bid, view } = setup(t);
+test("a delayed game cannot extend started bidding; an earlier game clips existing lots", (t) => {
+  const { store, roomId, at, bid, view, join } = setup(t);
+  join(guest);
   assert.equal(store.getRoomDate(roomId, host), slate.date);
   hasCode(() => store.getRoomDate(roomId, admin), "DAILY_MEMBERSHIP_REQUIRED");
   hasCode(() => store.getRoomDate(roomId, outsider), "DAILY_MEMBERSHIP_REQUIRED");
   at(starts);
   bid(host, 1, 19);
+  bid(guest, 7, 1);
   const originalEnd = view().auctions[0].endsAt;
   assert.deepEqual(store.listBiddingDates(), [slate.date]);
   const delayed = { date: slate.date, firstGameAt: puck + 20 * MINUTE, games: [{ id: "other-first" }] };
   store.syncBiddingSchedule(slate.date, delayed);
-  assert.equal(view().phase, "waiting");
+  assert.equal(view().phase, "auction");
+  assert.equal(view().auctionEndsAt, new Date(puck).toISOString());
   assert.equal(view().auctions[0].ownBid, 19);
   assert.equal(view().auctions[0].endsAt, originalEnd);
-  hasCode(() => bid(host, 2, 2), "DAILY_AUCTION_INACTIVE");
   at(starts + 2 * MINUTE);
   assert.equal(view().members[0].roster[0].id, "1");
   at(starts + 20 * MINUTE);
@@ -348,7 +352,7 @@ test("a new first game pauses or shortens bidding, preserving existing bids, sig
   const earlyTime = starts + 20 * MINUTE + 10_000;
   store.syncRoomSchedule(roomId, { ...delayed, firstGameAt: earlyTime });
   assert.equal(view().auctions[0].endsAt, new Date(earlyTime).toISOString());
-  assert.equal(view().availablePlayers.length, slate.players.length - 2);
+  assert.equal(view().availablePlayers.length, slate.players.length - 3);
   at(earlyTime);
   assert.equal(view().members[0].roster.length, 2);
   assert.deepEqual(view().members[0].roster.map((entry) => entry.price), [19, 21]);
@@ -361,7 +365,8 @@ test("a new first game pauses or shortens bidding, preserving existing bids, sig
 });
 
 test("schedule validation for an incoming bid handles unbid rooms and a fully cancelled active auction", (t) => {
-  const { store, roomId, at, bid, view } = setup(t);
+  const { store, roomId, at, bid, view, join } = setup(t);
+  join(guest);
   const later = { date: slate.date, firstGameAt: puck + MINUTE };
   at(starts);
   store.syncRoomSchedule(roomId, later);
@@ -396,9 +401,11 @@ test("a manager's rooms have independent pools, reservations and results", (t) =
   const { store, roomId, at, bid, create, join } = setup(t);
   const parallelRoom = create({ name: "Tuesday", requestId: "parallel" }).id;
   join(guest);
+  store.joinRoom({ actor: guest, roomId: parallelRoom });
   at(starts);
   bid(host, 1, 94);
   store.bid({ actor: host, roomId: parallelRoom, playerId: "1", amount: 75 });
+  store.bid({ actor: guest, roomId: parallelRoom, playerId: "2", amount: 2 });
   bid(guest, 2, 2);
   at(puck);
   store.updateScores({ roomId, pointsByPlayerId: { 1: 225, 2: 124 }, final: true });
@@ -423,9 +430,13 @@ test("refuses to initialize inside an existing season database", (t) => {
 
 test("restarts settle expired lots with no hidden writes on GET; admin can close at any time", (t) => {
   const filename = fileFixture(t);
-  const original = createDailyStore({ filename, clock: () => starts });
+  let now = starts - 1;
+  const original = createDailyStore({ filename, clock: () => now });
   const { id: roomId } = original.createRoom({ actor: host, name: "Persistent", capacity: 8, slate });
+  original.joinRoom({ roomId, actor: guest });
+  now = starts;
   original.bid({ roomId, actor: host, playerId: "7", amount: 50 });
+  original.bid({ roomId, actor: guest, playerId: "1", amount: 1 });
   original.close();
   const db = new DatabaseSync(filename);
   // The first Daily release wrote room metadata without an explicit mode.
@@ -453,10 +464,20 @@ test("restarts settle expired lots with no hidden writes on GET; admin can close
 
 test("early roster completion survives restart without writes from lobby, detail or scoring reads", t => {
   const filename = fileFixture(t);
-  const original = createDailyStore({ filename, clock: () => starts });
-  const { id: roomId } = original.createRoom({ actor: host, name: "Full roster", capacity: 8, slate });
+  let now = starts - 1;
+  const original = createDailyStore({ filename, clock: () => now });
+  const guestPlayers = ["F", "F", "F", "D", "D", "F", "F"].map((position, index) => ({
+    ...players[0], id: "guest-" + index, name: "Guest skater " + index, position,
+  }));
+  const fullSlate = { ...slate, players: [...players, ...guestPlayers] };
+  const { id: roomId } = original.createRoom({ actor: host, name: "Full rosters", capacity: 8, slate: fullSlate });
+  original.joinRoom({ roomId, actor: guest });
+  now = starts;
   for (const playerId of ["1", "2", "3", "4", "5", "7", "8"]) {
     original.bid({ roomId, actor: host, playerId, amount: 1 });
+  }
+  for (const player of guestPlayers) {
+    original.bid({ roomId, actor: guest, playerId: player.id, amount: 1 });
   }
   original.close();
   const db = new DatabaseSync(filename);
@@ -465,7 +486,8 @@ test("early roster completion survives restart without writes from lobby, detail
   const reopened = createDailyStore({ filename, clock: () => starts + 2 * MINUTE, existingOnly: true });
   try {
     assert.equal(reopened.getRoom({ roomId, actor: host }).phase, "locked");
-    assert.equal(reopened.listRooms()[0].auctionEndsAt, new Date(starts + 2 * MINUTE).toISOString());
+    assert.deepEqual(reopened.getRoom({ roomId, actor: host }).members.map(member => member.roster.length), [7, 7]);
+    assert.equal(reopened.listRooms()[0].auctionEndsAt, new Date(starts).toISOString());
     assert.equal(reopened.listScoringRooms()[0].id, roomId);
     assert.deepEqual(db.prepare("SELECT * FROM rooms").all(), stored);
     assert.equal(db.prepare("PRAGMA data_version").get().data_version, version);
@@ -477,7 +499,7 @@ test("early roster completion survives restart without writes from lobby, detail
 
 test("two independent connections racing for the last seat admit one manager", async (t) => {
   const filename = fileFixture(t);
-  const store = createDailyStore({ filename, clock: () => starts });
+  const store = createDailyStore({ filename, clock: () => starts - 1 });
   try {
     const { id: roomId } = store.createRoom({ actor: host, name: "Race", capacity: 2, slate });
     const barrier = new SharedArrayBuffer(4);
@@ -491,7 +513,7 @@ test("two independent connections racing for the last seat admit one manager", a
         try { store.joinRoom({ roomId:p.roomId, actor:p.actor }); parentPort.postMessage("joined"); }
         catch (error) {parentPort.postMessage(error.code);}
         finally {store.close();}
-      `, { eval: true, workerData: { barrier, now: starts, actor, roomId, filename, modulePath: require.resolve("../../src/daily/createDailyStore") } });
+      `, { eval: true, workerData: { barrier, now: starts - 1, actor, roomId, filename, modulePath: require.resolve("../../src/daily/createDailyStore") } });
       const ready = new Promise((resolve, reject) => { worker.once("message", resolve); worker.once("error", reject); });
       const done = new Promise((resolve, reject) => {
         worker.on("message", (result) => { if (result !== "ready") resolve(result); });

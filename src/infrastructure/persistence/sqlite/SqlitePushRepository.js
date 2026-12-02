@@ -38,7 +38,7 @@ function createSqlitePushRepository({ database, notificationWriter, configuredSe
       notificationWriter.insert({id:randomUUID(),userId,leagueId,eventType:'push_alert',messageDataJson:JSON.stringify({summary:title,path:url}),
         relatedFeature:null,relatedRecordId:null,deliveryStatus:'delivered',createdAtMs:at,deliveredAtMs:at,deduplicationKey:eventKey});
     }
-    if (preferences(userId)[category] === false) return;
+    if (preferences(userId).enabled !== true || preferences(userId)[category] !== true) return;
     if(category==='roster_illegal' && guard.locksAtMs-now<=2*HOUR && preferences(userId).roster_lock!==false) return;
     for (const sub of all('SELECT id FROM push_subscriptions WHERE user_id=? AND created_at_ms<=?',userId,at)) {
       run(`INSERT OR IGNORE INTO push_deliveries(id,subscription_id,user_id,league_id,team_id,commissioner_only,category,event_key,payload_json,guard_json,created_at_ms,expires_at_ms,next_attempt_at_ms)
@@ -189,7 +189,7 @@ function createSqlitePushRepository({ database, notificationWriter, configuredSe
       const sub=get(`SELECT p.* FROM push_subscriptions p JOIN sessions s ON s.id=p.session_id AND s.user_id=p.user_id
         JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.user_id=? AND s.status='active' AND s.idle_expires_at_ms>? AND s.absolute_expires_at_ms>?
         AND u.status='active'`,delivery.subscription_id,delivery.user_id,now,now);
-      if(!sub || !member(delivery.user_id,delivery.league_id,delivery.commissioner_only===1) || preferences(delivery.user_id)[delivery.category]===false || delivery.expires_at_ms<=now) return null;
+      if(!sub || !member(delivery.user_id,delivery.league_id,delivery.commissioner_only===1) || preferences(delivery.user_id).enabled!==true || preferences(delivery.user_id)[delivery.category]!==true || delivery.expires_at_ms<=now) return null;
       if(delivery.team_id && !managers(delivery.league_id,delivery.team_id).some(r=>r.user_id===delivery.user_id)) return null;
       if(!validGuard(delivery,now,rosterDecision)) return null;
       return JSON.parse(sub.subscription_json);

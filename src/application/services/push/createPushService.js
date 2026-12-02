@@ -7,7 +7,7 @@ function createPushService({ repository, leagueAuthorization, clock, config = { 
     settings,
     save({authenticated,input}) {
       const userId=actor(authenticated); if(!input || Object.keys(input).join()!=='preferences') invalid();
-      repository.savePreferences(userId,preferences(input.preferences),clock.nowMs()); return settings(authenticated);
+      repository.savePreferences(userId,preferences(input.preferences,repository.preferences(userId)),clock.nowMs()); return settings(authenticated);
     },
     subscribe({authenticated,input}) {
       const userId=actor(authenticated);

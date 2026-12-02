@@ -12,7 +12,7 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'daily-chat-'));
   const filename = path.join(dir,'daily.sqlite3');
   let now = Date.parse('2026-11-23T18:00:00Z');
-  const slate = { date:'2026-11-23',firstGameAt:now+3600000,players:[{id:'1',name:'Skater',team:'VAN',position:'F',opponent:'SEA'}] };
+  const slate = { date:'2026-11-23',firstGameAt:now+3600000,players:['1','2'].map(id=>({id,name:'Skater '+id,team:'VAN',position:'F',opponent:'SEA'})) };
   let store = createDailyStore({filename,clock:()=>now});
   const a=store.createRoom({actor:host,name:'A',capacity:3,slate}).id;
   const b=store.createRoom({actor:other,name:'B',capacity:3,slate}).id;
@@ -47,7 +47,10 @@ test('chat enforces membership, text, idempotency and authenticated names withou
 
 test('full history survives reopen, GET is read-only, scoring stays open and finalization atomically closes posting',t=>{
   const f=fixture(t); f.post(host,'Before auction');
-  f.advance(3600001);
+  f.advance(1800000);
+  f.store.bid({roomId:f.a,actor:host,playerId:'1',amount:1});
+  f.store.bid({roomId:f.a,actor:guest,playerId:'2',amount:1});
+  f.advance(1800001);
   assert.equal(f.store.getRoom({roomId:f.a,actor:host}).phase,'locked');
   f.post(guest,'While stats arrive');
   f.store.updateScores({roomId:f.a,pointsByPlayerId:{},final:false});
@@ -58,7 +61,7 @@ test('full history survives reopen, GET is read-only, scoring stays open and fin
   const before=rows();
   assert.equal(f.store.getChat({roomId:f.a,actor:guest}).messages.length,3);
   assert.equal(rows(),before); read.close();
-  f.store.updateScores({roomId:f.a,pointsByPlayerId:{},final:true});
+  f.store.updateScores({roomId:f.a,pointsByPlayerId:{'1':0,'2':0},final:true});
   assert.equal(f.store.getChat({roomId:f.a,actor:guest}).readOnly,true);
   assert.throws(()=>f.post(host,'after final','message-3'),{code:'DAILY_CHAT_READ_ONLY'});
   f.store.closeRoom({roomId:f.a,actor:host}); f.reopen();

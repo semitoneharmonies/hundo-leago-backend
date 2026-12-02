@@ -43,8 +43,9 @@ function fixture(t, disk = false) {
   store.closeRoom({ actor: host, roomId: first });
   const practice = create("Practice final", { mode: "practice", scheduledStartsAt: undefined });
   store.bid({ actor: host, roomId: practice, playerId: "1", amount: 50 });
+  store.bid({ actor: guest, roomId: practice, playerId: "2", amount: 1 });
   now += 30 * minute;
-  store.updateScores({ roomId: practice, final: true, pointsByPlayerId: { "1": 100 } });
+  store.updateScores({ roomId: practice, final: true, pointsByPlayerId: { "1": 100, "2": 0 } });
   t.after(() => { store.close(); if (directory) fs.rmSync(directory, { recursive: true, force: true }); });
   return { store, filename, names, now: () => now, first, second, practice, voided, unfinished, closed };
 }

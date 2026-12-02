@@ -45,6 +45,7 @@ test("spectators read waiting, live and scoring rooms without joining, writes or
   assert.equal(waiting.memberCount, 1);
   assert.equal(waiting.allowSpectatorChat, false);
   assert.equal(f.saved(), before);
+  f.store.joinRoom({ roomId, actor: admin });
   f.at(firstGameAt - 30 * minute);
   f.store.bid({ roomId, actor: host, playerId: "1", amount: 18 });
   const activeBefore = f.saved(), live = f.store.getRoom({ roomId, actor: spectator });
@@ -55,11 +56,12 @@ test("spectators read waiting, live and scoring rooms without joining, writes or
   assert.equal(live.members[0].availableCap, null);
   assert.equal(live.bidLimits.F.maxAmount, 0);
   assert.equal(live.chat, undefined);
-  assert.equal(live.members.length, 1);
+  assert.equal(live.members.length, 2);
   assert.throws(() => f.store.bid({ roomId, actor: spectator, playerId: "2", amount: 1 }), { code: "DAILY_MEMBERSHIP_REQUIRED" });
   assert.throws(() => f.store.closeRoom({ roomId, actor: spectator }), { code: "DAILY_CLOSE_FORBIDDEN" });
   assert.equal(f.saved(), activeBefore);
   assert.equal(f.store.getRoom({ roomId, actor: host }).auctions[0].ownBid, 18);
+  f.store.bid({ roomId, actor: admin, playerId: "2", amount: 1 });
   f.at(firstGameAt);
   const lockedBefore = f.saved(), locked = f.store.getRoom({ roomId, actor: spectator });
   assert.equal(locked.phase, "locked");
@@ -85,9 +87,13 @@ test("spectator chat is opt-in, uses authenticated names, stays isolated and bec
   assert.throws(() => f.store.getChat({ roomId, actor: null }), { code: "DAILY_SIGN_IN_REQUIRED" });
   f.reopen();
   assert.equal(f.store.getChat({ roomId, actor: spectator }).messages.length, 2);
+  f.store.joinRoom({ roomId, actor: admin });
+  f.at(firstGameAt - 30 * minute);
+  f.store.bid({ roomId, actor: host, playerId: "1", amount: 1 });
+  f.store.bid({ roomId, actor: admin, playerId: "2", amount: 1 });
   f.at(firstGameAt);
   f.post(roomId, spectator, "Stats are arriving", "message-2");
-  f.store.updateScores({ roomId, pointsByPlayerId: {}, final: true });
+  f.store.updateScores({ roomId, pointsByPlayerId: { "1": 0, "2": 0 }, final: true });
   assert.equal(f.store.getChat({ roomId, actor: spectator }).readOnly, true);
   assert.equal(f.store.getChat({ roomId, actor: spectator }).canPost, false);
   assert.throws(() => f.post(roomId, spectator, "After final", "message-3"), { code: "DAILY_CHAT_READ_ONLY" });

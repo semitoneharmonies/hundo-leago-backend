@@ -15,7 +15,7 @@ const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const template=new Database(':memory:'); template.pragma('foreign_keys=ON');
 migrateDatabase({database:template,migrationsDirectory:path.resolve(__dirname,'../../database/migrations'),applicationBuildId:'web-push-test'});
 const bytes=template.serialize(); template.close();
-function fixture(t) {
+function fixture(t, { optIn = true } = {}) {
   const db=new Database(bytes); db.pragma('foreign_keys=ON'); t.after(()=>db.close());
   const insert=(table,row)=>{ try { return db.prepare(`INSERT INTO ${table}(${Object.keys(row).join(',')}) VALUES(${Object.keys(row).map(k=>'@'+k).join(',')})`).run(row); } catch(error) { throw new Error(`${table}: ${error.message}`); } };
   let now=NOW;
@@ -33,6 +33,7 @@ function fixture(t) {
   }
   const writer=createSqliteNotificationWriter({database:db});
   const repo=createSqlitePushRepository({database:db,notificationWriter:writer});
+  if (optIn) for (let n=1;n<=3;n++) repo.savePreferences(id(n),{...policy.DEFAULT_PREFERENCES,enabled:true},NOW-500);
   const key=crypto.createECDH('prime256v1'); key.generateKeys();
   const sub=n=>({endpoint:`https://fcm.googleapis.com/fcm/send/test-${n}`,keys:{p256dh:key.getPublicKey().toString('base64url'),auth:Buffer.alloc(16,n).toString('base64url')}});
   repo.subscribe(id(1),id(11),sub(1),NOW-500); repo.subscribe(id(2),id(12),sub(2),NOW-500); repo.subscribe(id(3),id(13),sub(3),NOW-500);
@@ -52,6 +53,59 @@ test('settings reads do not write; preferences require exact categories',t=>{
   assert.throws(()=>f.service.save({authenticated:f.auth,input:{preferences:{anything:true}}}),{code:'PUSH_INPUT_INVALID'});
   f.service.save({authenticated:f.auth,input:{preferences:{...policy.DEFAULT_PREFERENCES,auction_bid:false}}}); assert.equal(f.repo.preferences(id(1)).auction_bid,false);
 });
+
+test('Leago requires explicit opt-in and legacy category saves preserve the master and subscription',t=>{
+  const f=fixture(t,{optIn:false});
+  const before=f.db.prepare('SELECT total_changes() n').get().n;
+  assert.equal(f.service.settings(f.auth).preferences.enabled,false);
+  assert.equal(f.db.prepare('SELECT total_changes() n').get().n,before);
+  const {enabled:ignored,...legacy}=policy.DEFAULT_PREFERENCES;
+  f.service.subscribe({authenticated:f.auth,input:{subscription:f.sub(1)}});
+  f.service.save({authenticated:f.auth,input:{preferences:{...legacy,trade_received:false}}});
+  assert.equal(f.repo.preferences(id(1)).enabled,false,'Device setup and old category-only requests cannot opt in');
+  f.service.save({authenticated:f.auth,input:{preferences:{...legacy,enabled:true,trade_received:false}}});
+  f.service.save({authenticated:f.auth,input:{preferences:{...legacy,trade_received:false,auction_bid:false}}});
+  assert.equal(f.repo.preferences(id(1)).enabled,true,'Old clients preserve an explicit master choice');
+  f.service.save({authenticated:f.auth,input:{preferences:{...f.repo.preferences(id(1)),enabled:false}}});
+  const reread=createSqlitePushRepository({database:f.db,notificationWriter:{insert(){throw Error('unexpected write');}}}).preferences(id(1));
+  assert.equal(reread.enabled,false);assert.equal(reread.trade_received,false);assert.equal(reread.auction_bid,false);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM push_subscriptions WHERE user_id=?').get(id(1)).n,1);
+  assert.throws(()=>f.service.save({authenticated:f.auth,input:{preferences:{...legacy,enabled:'true'}}}),{code:'PUSH_INPUT_INVALID'});
+});
+
+test('a Leago master opt-out suppresses already queued delivery without deleting the shared subscription',async t=>{
+  const f=fixture(t);f.notify('league_calendar_changed');f.repo.collect(NOW,f.rosterDecision);
+  assert.equal(f.repo.due(NOW).length,1);
+  f.service.save({authenticated:f.auth,input:{preferences:{...f.repo.preferences(id(1)),enabled:false}}});
+  await f.service.deliverDue();assert.equal(f.sent.length,0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM push_subscriptions').get().n,3);
+});
+
+for (const leagoEnabled of [false,true]) for (const dailyEnabled of [false,true]) {
+  test(`independent delivery: Leago ${leagoEnabled}, Daily ${dailyEnabled}`,async t=>{
+    const f=fixture(t,{optIn:false});
+    const {createDailyService}=require('../../src/daily/createDailyService');
+    const {DEFAULT_DAILY_PREFERENCES}=require('../../src/daily/dailyNotifications');
+    const start=Date.parse('2026-11-23T20:30:00Z'),minute=60000;
+    let now=start-60*minute;const dailySent=[];
+    const slate={date:'2026-11-23',firstGameAt:start+4*60*minute,players:[{id:'p',name:'Player',position:'F',team:'VAN',opponent:'SEA'}]};
+    const daily=createDailyService({filename:':memory:',clock:()=>now,
+      feed:{getSchedule:async()=>slate,getSlate:async()=>slate,getScores:async()=>({final:false,pointsByPlayerId:{}})},
+      subscriptions:userId=>f.db.prepare('SELECT subscription_json FROM push_subscriptions WHERE user_id=?').all(userId).map(row=>JSON.parse(row.subscription_json)),
+      push:{available:true,send:async(device,payload)=>dailySent.push({device,payload})}});
+    t.after(()=>daily.close());
+    const actor={id:id(1),name:'Manager'};
+    f.service.save({authenticated:f.auth,input:{preferences:{...policy.DEFAULT_PREFERENCES,enabled:leagoEnabled,trade_received:false}}});
+    daily.updateNotificationSettings({actor,input:{preferences:{...DEFAULT_DAILY_PREFERENCES,enabled:dailyEnabled,win:false}}});
+    await daily.create({actor,input:{name:'Independent room',capacity:2,slateDate:slate.date,auctionStartsAt:new Date(start).toISOString()}});
+    now=start-10*minute;f.notify('league_calendar_changed');
+    await Promise.all([daily.runMaintenance(),f.service.deliverDue()]);
+    assert.equal(f.sent.length,Number(leagoEnabled));assert.equal(dailySent.length,Number(dailyEnabled));
+    assert.equal(f.repo.preferences(id(1)).trade_received,false);
+    assert.equal(daily.notificationSettings({actor}).preferences.win,false);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM push_subscriptions WHERE user_id=?').get(id(1)).n,1);
+  });
+}
 test('subscription validation rejects arbitrary hosts, credentials and malformed keys',t=>{
   const f=fixture(t); assert.deepEqual(policy.subscription(f.sub(1)),f.sub(1));
   for(const endpoint of ['http://fcm.googleapis.com/x','https://127.0.0.1/x','https://fcm.googleapis.com.evil.test/x','https://user:pass@fcm.googleapis.com/x']) assert.throws(()=>policy.subscription({...f.sub(1),endpoint}),{code:'PUSH_INPUT_INVALID'});
@@ -70,7 +124,7 @@ test('revoked sessions and removed memberships suppress queued delivery',async t
   await f.service.deliverDue(); assert.equal(f.sent.length,0);
 });
 test('disabled category and other-league users do not get a push',async t=>{
-  const f=fixture(t); f.repo.savePreferences(id(1),{...policy.DEFAULT_PREFERENCES,schedule_changed:false},NOW);
+  const f=fixture(t); f.repo.savePreferences(id(1),{...policy.DEFAULT_PREFERENCES,enabled:true,schedule_changed:false},NOW);
   f.notify('league_calendar_changed',1); f.notify('league_calendar_changed',3); await f.service.deliverDue(); assert.equal(f.sent.length,0);
 });
 test('two-hour reminder deduplicates and a moved deadline suppresses old delivery',async t=>{
@@ -181,7 +235,7 @@ test('durable timer receipts prevent requeue after reset cleanup while a changed
 });
 test('preferences and team ownership are rechecked immediately before sending',async t=>{
   const f=fixture(t); f.week(); f.repo.collect(NOW,f.rosterDecision);
-  f.repo.savePreferences(id(1),{...policy.DEFAULT_PREFERENCES,roster_lock:false},NOW);
+  f.repo.savePreferences(id(1),{...policy.DEFAULT_PREFERENCES,enabled:true,roster_lock:false},NOW);
   f.db.prepare("UPDATE team_manager_assignments SET status='ended',ended_at_ms=? WHERE user_id=?").run(NOW,id(2));
   await f.service.deliverDue(); assert.equal(f.sent.length,0);
 });

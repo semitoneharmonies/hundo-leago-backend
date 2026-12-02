@@ -1,7 +1,9 @@
 "use strict";
 
 const { createHash, randomUUID } = require("node:crypto");
-const { MINUTE, MINUTE_FLOOR_VERSION, auctionStart, auctionEnd, earlyClosureAt, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom } = require("./dailyRoom");
+const { MINUTE, MINUTE_FLOOR_VERSION, auctionStart, auctionEnd, earlyClosureAt, insufficientParticipationAt, voidInsufficientParticipation, settleUncontested, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom } = require("./dailyRoom");
+const { ROOM_COLOURS, defaultRoomName } = require("./dailyRoomIdentity");
+const { vancouverDate } = require("./vancouverDate");
 const { validatedScoringDetails } = require("./dailyScoring");
 const { validateAuctionStart, validateAuctionFormat, auctionRules, eligibleGames, SLATE_SELECTION_VERSION } = require("./dailySchedule");
 const { validateDailyAppearance } = require("./dailyProfile");
@@ -224,6 +226,8 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   const completedOrder = "json_extract(info,'$.finishedAt') DESC,date DESC,id DESC";
   function winnerComments() {
     // All completed rooms participate, including archived and practice rooms.
+    // Keep historical assignments even when their results are now ineligible:
+    // removing draws would reshuffle valid comments and the remaining cycle.
     // This query also runs under updateScores' write lock before allocating draws.
     const rows = db.prepare(`SELECT id,date,json_extract(info,'$.finishedAt') AS finishedAt,
       json_extract(info,'$.winners') AS winners,json_extract(info,'$.winnerCommentCycle') AS cycle
@@ -234,19 +238,21 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function namesFor(rooms) {
     return usernames([...new Set(rooms.flatMap(room => room.members.map(member => member.id)))]);
   }
+  function eligibleCompletedRows() {
+    return db.prepare(`SELECT * FROM rooms WHERE ${completedWhere} ORDER BY ${completedOrder}`).all()
+      .filter(row => insufficientParticipationAt(fromRow(row), clock()) === null);
+  }
   function getLeaderboard({ actor, query }) {
     requireActor(actor);
     const sorting = history.validateLeaderboardQuery(query);
-    const rooms = db.prepare(`SELECT info,play FROM rooms WHERE ${completedWhere}
-      AND COALESCE(json_extract(info,'$.mode'),'scheduled')<>'practice' ORDER BY ${completedOrder}`).all().map(fromRow);
+    const rooms = eligibleCompletedRows().map(fromRow).filter(room => room.mode !== "practice");
     return history.leaderboard(rooms, namesFor(rooms), sorting);
   }
   function listHistory({ actor, query }) {
     requireActor(actor);
     const { limit, offset } = history.validateHistoryQuery(query);
-    const totalRooms = db.prepare(`SELECT count(*) AS n FROM rooms WHERE ${completedWhere}`).get().n;
-    const rooms = db.prepare(`SELECT info FROM rooms WHERE ${completedWhere} ORDER BY ${completedOrder} LIMIT ? OFFSET ?`)
-      .all(limit, offset).map(row => JSON.parse(row.info));
+    const eligible = eligibleCompletedRows(), totalRooms = eligible.length;
+    const rooms = eligible.slice(offset, offset + limit).map(fromRow);
     const names = namesFor(rooms), comments = winnerComments();
     return { rooms: rooms.map(room => history.historySummary(comments.project(room), names)), totalRooms,
       nextOffset: offset + rooms.length < totalRooms ? offset + rooms.length : null };
@@ -254,7 +260,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function getHistoryRoom({ actor, roomId }) {
     requireActor(actor);
     const row = db.prepare(`SELECT * FROM rooms WHERE id=? AND ${completedWhere}`).get(roomId);
-    if (!row) reject(404, "DAILY_HISTORY_NOT_FOUND", "This completed room could not be found.");
+    if (!row || insufficientParticipationAt(fromRow(row), clock()) !== null) reject(404, "DAILY_HISTORY_NOT_FOUND", "This completed room could not be found.");
     const room = winnerComments().project(fromRow(row));
     const view = history.historyRoom(room, getSlate(row), namesFor([room]), clock());
     view.members = view.members.map(member => ({ ...member, dailyAppearance: appearance(member.id) }));
@@ -263,10 +269,11 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function listRecentWinners({ actor }) {
     requireActor(actor);
     const now = clock(), day = 24 * 60 * MINUTE;
-    const rooms = db.prepare(`SELECT info FROM rooms WHERE ${completedWhere}
+    const rooms = db.prepare(`SELECT info,play FROM rooms WHERE ${completedWhere}
       AND json_type(info,'$.finishedAt')='integer'
       AND json_extract(info,'$.finishedAt')>? AND json_extract(info,'$.finishedAt')<=?
-      ORDER BY ${completedOrder}`).all(now - day, now).map(row => JSON.parse(row.info));
+      ORDER BY ${completedOrder}`).all(now - day, now).map(fromRow)
+      .filter(room => insufficientParticipationAt(room, now) === null);
     const names = namesFor(rooms), comments = winnerComments();
     return { rooms: rooms.flatMap(room => {
       const announcedAt = firstWinAnnouncementAt(room);
@@ -284,9 +291,9 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   }
   function getChat({ roomId, actor }) {
     requireActor(actor);
-    const room = JSON.parse(findRoom(roomId).info);
+    const room = fromRow(findRoom(roomId));
     requireChatAccess(room, actor.id);
-    return chatView(room, appearance);
+    return chatView({ ...room, void: phase(room, clock()) === "void" }, appearance);
   }
   function postChat({ roomId, actor, input, requestId }) {
     requireActor(actor);
@@ -297,7 +304,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return transaction(() => {
       const row = findRoom(roomId), room = fromRow(row);
       requireChatAccess(room, actor.id);
-      if (room.finished || room.void || room.closed) reject(409, "DAILY_CHAT_READ_ONLY", "This room's chat is now read-only.");
+      if (["finished", "void", "closed"].includes(phase(room, clock()))) reject(409, "DAILY_CHAT_READ_ONLY", "This room's chat is now read-only.");
       const messages = room.chat || [];
       const prior = messages.find(message => message.userId === actor.id && message.requestId === requestId);
       if (prior) {
@@ -321,7 +328,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return transaction(() => {
       const row = findRoom(roomId), room = fromRow(row);
       requireChatAccess(room, actor.id);
-      if (room.finished || room.void || room.closed) reject(409, "DAILY_CHAT_READ_ONLY", "This room's chat is now read-only.");
+      if (["finished", "void", "closed"].includes(phase(room, clock()))) reject(409, "DAILY_CHAT_READ_ONLY", "This room's chat is now read-only.");
       const message = (room.chat || []).find(item => item.id === input.messageId);
       if (!message) reject(404, "DAILY_CHAT_MESSAGE_NOT_FOUND", "This message could not be found.");
       if (message.userId === actor.id) reject(400, "DAILY_CHAT_OWN_REACTION", "You can react to other people's messages.");
@@ -363,8 +370,18 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       reject(400, "DAILY_REQUEST_ID", "Use a valid request identifier.");
     }
   }
-  function replayCreate({ actor, name, capacity, requestId, slateDate, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus, auctionFormat = "standard", capBonusRatePercent: requestedRate }) {
+  function creationDefaults({ actor }, now = clock()) {
+    requireActor(actor);
+    const date = vancouverDate(now);
+    const count = db.prepare("SELECT info FROM rooms WHERE creator_id=?").all(actor.id).filter(row => {
+      const room = JSON.parse(row.info);
+      return room.creationDate === date || (Number.isSafeInteger(room.createdAtMs) && vancouverDate(room.createdAtMs) === date);
+    }).length;
+    return { date, ordinal: count + 1 };
+  }
+  function replayCreate({ actor, name, capacity, requestId, slateDate, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus, auctionFormat = "standard", capBonusRatePercent: requestedRate, nameIsDefault = false }) {
     checkSetup(actor, name, capacity, requestId);
+    if (typeof nameIsDefault !== "boolean") reject(400, "DAILY_ROOM_NAME", "Choose a default or custom room name.");
     spectatorChatSetting(allowSpectatorChat);
     const rate = capBonusBasisPoints(requestedRate, capSavingsBonus);
     validateAuctionFormat(auctionFormat);
@@ -373,7 +390,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     const row = priorCreate.get(actor.id, requestId);
     if (!row) return null;
     const info = JSON.parse(row.info);
-    if (info.name !== name.trim() || info.capacity !== capacity ||
+    if ((info.nameIsDefault === true) !== nameIsDefault || (!nameIsDefault && info.name !== name.trim()) || info.capacity !== capacity ||
         (info.mode ?? "scheduled") !== mode || (info.allowSpectatorChat === true) !== allowSpectatorChat ||
         (info.auctionFormat ?? "standard") !== auctionFormat ||
         ((requestedRate !== undefined || info.capBonusBasisPoints !== undefined) && capBonusRatePercent(info) !== rate / 100) ||
@@ -386,7 +403,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   }
   function createRoom(input) {
     const { actor, name, capacity, slate, requestId, scheduledStartsAt, mode = "scheduled", allowSpectatorChat = false, capSavingsBonus,
-      auctionFormat = "standard", capBonusRatePercent: requestedRate } = input;
+      auctionFormat = "standard", capBonusRatePercent: requestedRate, nameIsDefault = false } = input;
     return transaction(() => {
       const replay = replayCreate(input);
       if (replay) return replay;
@@ -407,7 +424,11 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       if (mode === "scheduled" && now >= slate.firstGameAt) reject(409, "DAILY_ROOM_LOCKED", "The first game has already started.");
       const member = { id: actor.id, name: actor.name };
       const rate = capBonusBasisPoints(requestedRate, capSavingsBonus);
-      const info = { id: randomUUID(), name: name.trim(), capacity, commissionerId: actor.id, date: slate.date,
+      const creation = creationDefaults({ actor }, now);
+      const colourSequence = db.prepare("SELECT COALESCE(MAX(json_extract(info,'$.colourSequence')),-1)+1 AS next FROM rooms").get().next;
+      const info = { id: randomUUID(), name: nameIsDefault ? defaultRoomName(actor.name, creation.ordinal, auctionFormat) : name.trim(),
+        nameIsDefault, creationDate: creation.date, creationOrdinal: creation.ordinal, colourSequence,
+        outlineColour: ROOM_COLOURS[colourSequence % ROOM_COLOURS.length], capacity, commissionerId: actor.id, date: slate.date,
         biddingVersion: MINUTE_FLOOR_VERSION,
         scoringVersion: rate === 0 ? CLASSIC_VERSION : CAP_SAVINGS_VERSION, capBonusBasisPoints: rate, allowSpectatorChat, auctionFormat,
         mode, firstGameAt: slate.firstGameAt, ...(mode === "practice" ? { practiceEndsAt: now + auctionRules({ auctionFormat }).minutes * MINUTE } : {}),
@@ -443,10 +464,11 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return mutate(input, (room, _slate, now) => {
       const admin = input.actor.isAdmin === true;
       const commissioner = input.actor.id === room.commissionerId;
-      if (!admin && !(commissioner && (room.finished || room.void))) {
+      if (!admin && !(commissioner && ["finished", "void"].includes(phase(room, now)))) {
         reject(403, "DAILY_CLOSE_FORBIDDEN", "Only an admin or the commissioner of a completed room can close it.");
       }
       if (room.closed) return;
+      voidInsufficientParticipation(room, now);
       room.closed = true;
       room.closedAt = now;
     });
@@ -479,10 +501,14 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function listDueNotifications() {
     return allDueNotices().filter(notice => !fromRow(findRoom(notice.roomId)).notificationReceipts?.includes(notice.id));
   }
+  function isPushNotificationEnabled(userId, category) {
+    const preferences = notificationPreferences(userId);
+    return preferences.enabled === true && preferences[category] === true;
+  }
   function listDuePushNotifications() {
     return allDueNotices().filter(notice => {
-      const preferences = notificationPreferences(notice.userId), room = fromRow(findRoom(notice.roomId));
-      if (!preferences.enabled || !preferences[notice.category] || room.pushNotificationReceipts?.includes(notice.id)) return false;
+      const room = fromRow(findRoom(notice.roomId));
+      if (!isPushNotificationEnabled(notice.userId, notice.category) || room.pushNotificationReceipts?.includes(notice.id)) return false;
       // Preserve delivery receipts from the original reminder implementation.
       return notice.category !== "reminder" || !db.prepare("SELECT 1 FROM sent_reminders WHERE room_id=? AND user_id=? AND starts_at=?")
         .get(notice.roomId, notice.userId, Date.parse(notice.messageData.auctionStartsAt));
@@ -545,19 +571,42 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       return { id: row.id, date: row.date, slate: slates.get(row.slate_id), playerIds: JSON.parse(row.play).lots.map((lot) => lot.playerId) };
     });
   }
+  function voidInsufficientParticipationRooms() {
+    return transaction(() => {
+      const now = clock(), changed = [];
+      for (const row of db.prepare("SELECT * FROM rooms WHERE closed=0 AND ended=0").all()) {
+        const room = fromRow(row);
+        if (voidInsufficientParticipation(room, now)) { save(row, room); changed.push(room.id); }
+      }
+      return changed;
+    });
+  }
   function listStatsHydrationRooms() {
     return db.prepare(`SELECT * FROM rooms WHERE closed=0 AND ended=1
       AND json_extract(info,'$.finished')=1 AND json_extract(info,'$.void')=0
-      AND json_type(play,'$.scoringDetails') IS NULL`).all().map(row => ({
+      AND json_type(play,'$.scoringDetails') IS NULL`).all()
+      .filter(row => insufficientParticipationAt(fromRow(row), clock()) === null).map(row => ({
       id: row.id, date: row.date, slate: getSlate(row), hydrateStatsOnly: true,
     }));
+  }
+  function settleUncontestedRooms() {
+    return transaction(() => {
+      const now = clock(), changed = [];
+      for (const row of db.prepare("SELECT * FROM rooms WHERE closed=0 AND ended=0 AND json_array_length(play,'$.lots')>0").all()) {
+        const room = fromRow(row);
+        if (settleUncontested(room, getSlate(row), now)) { save(row, room); changed.push(room.id); }
+      }
+      return changed;
+    });
   }
   function updateScores({ roomId, pointsByPlayerId, playerStatsById, final, voided, hydrateStatsOnly = false }) {
     return transaction(() => {
       const row = findRoom(roomId);
       const room = fromRow(row);
       if (room.closed || room.void) return;
+      if (voidInsufficientParticipation(room, clock())) { save(row, room); return; }
       if (room.finished || hydrateStatsOnly) {
+        if (insufficientParticipationAt(room, clock()) !== null) return;
         if (!room.finished || !final || voided || room.scoringDetails) return;
         // Backfill presentation evidence only when every signed total still agrees.
         const details = validatedScoringDetails(room, getSlate(row), playerStatsById, pointsByPlayerId, true);
@@ -618,13 +667,13 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       if (row.closed || row.ended || now >= row.first_game_at) return;
       const room = fromRow(row);
       if (firstGameAt === room.firstGameAt) return;
-      if (room.mode === "practice" || phase(room, now) === "locked") return;
+      if (room.mode === "practice" || ["locked", "void"].includes(phase(room, now))) return;
       if (firstGameAt === null) {
         room.void = true;
         room.voidAt = now;
       } else {
         room.firstGameAt = firstGameAt;
-        if (room.scheduledStartsAt !== undefined) room.scheduledStartsAt = Math.min(room.scheduledStartsAt, firstGameAt - 30 * MINUTE);
+        if (room.scheduledStartsAt !== undefined) room.scheduledStartsAt = Math.min(room.scheduledStartsAt, firstGameAt - auctionRules(room).minutes * MINUTE);
         for (const lot of room.lots) {
           if (lot.endsAt > now) lot.endsAt = Math.min(lot.endsAt, auctionEnd(room));
         }
@@ -642,7 +691,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   function syncFrozenSchedule(roomId, schedule) {
     return transaction(() => {
       const row = findRoom(roomId), room = fromRow(row), slate = getSlate(row), now = clock();
-      if (room.closed || room.finished || room.void || phase(room, now) === "locked") return;
+      if (room.closed || room.finished || room.void || ["locked", "void"].includes(phase(room, now))) return;
       const current = new Map((schedule?.games || []).map(game => [game.id, game]));
       const disqualified = new Set(slate.disqualifiedGameIds || []);
       for (const id of slate.selectedGameIds) {
@@ -690,7 +739,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
         if (slateId) {
           db.prepare("UPDATE rooms SET slate_id=? WHERE id=?").run(slateId, room.id);
           room.firstGameAt = slate.firstGameAt;
-          if (room.scheduledStartsAt !== undefined) room.scheduledStartsAt = Math.min(room.scheduledStartsAt, slate.firstGameAt - 30 * MINUTE);
+          if (room.scheduledStartsAt !== undefined) room.scheduledStartsAt = Math.min(room.scheduledStartsAt, slate.firstGameAt - auctionRules(room).minutes * MINUTE);
         } else room.void = true;
         save(row, room);
       }
@@ -698,8 +747,8 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   }
 
   return {
-    getLeaderboard, listHistory, getHistoryRoom, listRecentWinners,
-    captureAnalyticsStarts, getNotificationSettings, updateNotificationSettings, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
+    getLeaderboard, listHistory, getHistoryRoom, listRecentWinners, creationDefaults, settleUncontestedRooms,
+    captureAnalyticsStarts, voidInsufficientParticipationRooms, getNotificationSettings, updateNotificationSettings, isPushNotificationEnabled, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
     listRooms: ({ actor } = {}) => {
       const comments = winnerComments();
       return visibleRows.all().map(row => summary(comments.project(fromRow(row)), actor, clock()));

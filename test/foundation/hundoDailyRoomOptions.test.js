@@ -11,7 +11,7 @@ const { auctionStartOptions, parseAuctionStart, eligibleGames, SLATE_SELECTION_V
 const { capBonusBasisPoints, dailyTeamScore, CAP_SAVINGS_VERSION } = require("../../src/daily/dailyTeamScore");
 
 const minute = 60_000, date = "2026-11-30", noon = Date.parse("2026-11-30T19:00:00Z");
-const host = { id: "host", name: "Host" };
+const host = { id: "host", name: "Host" }, guest = { id: "guest", name: "Guest" };
 const game = (id, at, state = "FUT") => ({ id, startsAtMs: at, gameState: state, homeTeam: "VAN", awayTeam: "SEA" });
 const player = (id, gameId) => ({ id, name: "Skater " + id, position: "F", team: "VAN", opponent: "SEA", gameIds: [gameId] });
 function fixture(t, { filename = ":memory:" } = {}) {
@@ -68,6 +68,7 @@ test("all eight Pacific dates remain visible, and Rapid keeps a day open after t
 test("late creation freezes only eligible future games, including a start exactly at auction close", async t => {
   const f = fixture(t);
   const { room } = await f.create();
+  f.daily.join({ actor: guest, roomId: room.id });
   assert.equal(room.firstGameAt, new Date(noon + 60 * minute).toISOString());
   assert.equal(room.auctionEndsAt, room.firstGameAt);
   assert.deepEqual(room.games.map(g => g.id), ["2", "3"]);
@@ -84,6 +85,7 @@ test("late creation freezes only eligible future games, including a start exactl
 
 test("Rapid uses five-minute starts, sixty-second lots, correct reminders and a fixed ten-minute close", async t => {
   const f = fixture(t);
+  const guest = { id: "guest", name: "Guest" };
   const start = noon + 5 * minute;
   const { room } = await f.create({ auctionFormat: "rapid", auctionStartsAt: new Date(start).toISOString() });
   assert.equal(room.auctionDurationMinutes, 10);
@@ -91,11 +93,12 @@ test("Rapid uses five-minute starts, sixty-second lots, correct reminders and a 
   assert.equal(room.rules.lotSeconds, 60);
   assert.equal(room.auctionEndsAt, new Date(start + 10 * minute).toISOString());
   assert.equal(f.daily.reminders({ actor: host }).reminders[0].auctionStartsAt, room.auctionStartsAt);
+  f.daily.join({ actor: guest, roomId: room.id });
   f.setNow(start);
   const bid = await f.daily.bid({ actor: host, roomId: room.id, input: { playerId: "21", amount: 1 } });
   assert.equal(bid.room.auctions[0].endsAt, new Date(start + minute).toISOString());
   f.setNow(start + 9 * minute + 59_000);
-  const last = await f.daily.bid({ actor: host, roomId: room.id, input: { playerId: "31", amount: 10 } });
+  const last = await f.daily.bid({ actor: guest, roomId: room.id, input: { playerId: "31", amount: 20 } });
   assert.equal(last.room.auctions[0].endsAt, room.auctionEndsAt);
   f.setNow(start + 10 * minute);
   assert.equal(f.daily.room({ actor: host, roomId: room.id }).room.phase, "locked");
@@ -128,6 +131,7 @@ test("each cap rate is exact, keeps legacy defaults, and rejects invalid values 
 test("pre-bid refresh updates chosen rosters without adding a new game or changing the original auction close", async t => {
   const f = fixture(t);
   const { room } = await f.create();
+  f.daily.join({ actor: guest, roomId: room.id });
   f.rosterPlayers.set("2", [player("22", "2")]);
   f.schedules.get(date).games.push(game("5", noon + 120 * minute));
   f.rosterPlayers.set("5", [player("51", "5")]);
@@ -150,6 +154,7 @@ test("pre-bid refresh updates chosen rosters without adding a new game or changi
 test("rescheduled early or newly-live selected games become ineligible while existing bids and other games survive", async t => {
   const f = fixture(t);
   const { room } = await f.create();
+  f.daily.join({ actor: guest, roomId: room.id });
   f.setNow(noon + 30 * minute);
   await f.daily.bid({ actor: host, roomId: room.id, input: { playerId: "21", amount: 1 } });
   f.schedules.get(date).games.find(g => g.id === "2").startsAtMs = noon + 45 * minute;

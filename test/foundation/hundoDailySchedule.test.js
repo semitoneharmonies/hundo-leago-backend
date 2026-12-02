@@ -11,6 +11,7 @@ const tonight = Date.parse("2026-11-25T03:15:00Z"); // November 24, 8:15pm Pacif
 const firstGameAt = Date.parse("2026-11-26T00:00:00Z"); // November 25, 5pm Pacific.
 const slate = { date: tomorrow, firstGameAt, games: [{ id: "42" }], players: [
   { id: "21", name: "Player", position: "F", team: "VAN", opponent: "SEA" },
+  { id: "22", name: "Rival player", position: "D", team: "SEA", opponent: "VAN" },
 ] };
 
 test("tomorrow's start choices begin at tonight's next quarter and retain the exact latest legal time", () => {
@@ -64,7 +65,10 @@ test("a tomorrow-slate room created after today's puck drop can draft tonight, r
   now = tonight - 10 * minute;
   await daily.runMaintenance();
   assert.ok(notices.some(notice => notice.type === "daily_auction_reminder"));
+  const rival = { id: "rival", name: "Rival" };
+  daily.join({ actor: rival, roomId: room.id });
   now = tonight;
+  await daily.bid({ actor: rival, roomId: room.id, input: { playerId: "22", amount: 1 } });
   await daily.bid({ actor, roomId: room.id, input: { playerId: "21", amount: 1 } });
   assert.equal(read().phase, "auction");
   now = tonight + 30 * minute;

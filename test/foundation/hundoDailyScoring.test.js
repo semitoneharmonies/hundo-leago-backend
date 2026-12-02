@@ -38,12 +38,13 @@ function fileFixture(t) {
   return { filename: path.join(dir, "daily.sqlite"), keep: resource => { resources.push(resource); return resource; } };
 }
 function setup(t, filename = ":memory:") {
-  let now = puck - 30 * minute;
+  let now = puck - 30 * minute - 1;
   const clock = () => now;
   const store = createDailyStore({ filename, clock });
   t.after(() => store.close());
   const { id: roomId } = store.createRoom({ actor: host, name: "Stats", capacity: 4, slate });
   store.joinRoom({ roomId, actor: guest });
+  now++;
   for (const player of slate.players) store.bid({ roomId, actor: player.id === "3" ? guest : host,
     playerId: player.id, amount: Number(player.id) + 4 });
   now = puck;

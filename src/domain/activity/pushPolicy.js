@@ -1,10 +1,15 @@
 const CATEGORIES = Object.freeze(['trade_received','trade_accepted','trade_closed','auction_bid','auction_result','auction_closing','roster_illegal','roster_lock','schedule_changed','announcement','fad_action','commissioner_action']);
-const DEFAULT_PREFERENCES = Object.freeze(Object.fromEntries(CATEGORIES.map(key => [key, true])));
+const DEFAULT_PREFERENCES = Object.freeze({ enabled: false, ...Object.fromEntries(CATEGORIES.map(key => [key, true])) });
 function invalid() { throw Object.assign(new Error('Invalid notification settings.'), { code: 'PUSH_INPUT_INVALID' }); }
-function preferences(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== CATEGORIES.length ||
-    CATEGORIES.some(key => typeof value[key] !== 'boolean') || Object.keys(value).some(key => !CATEGORIES.includes(key))) invalid();
-  return Object.fromEntries(CATEGORIES.map(key => [key,value[key]]));
+function preferences(value, previous = DEFAULT_PREFERENCES) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+    CATEGORIES.some(key => typeof value[key] !== 'boolean') ||
+    Object.keys(value).some(key => key !== 'enabled' && !CATEGORIES.includes(key)) ||
+    (Object.hasOwn(value, 'enabled') && typeof value.enabled !== 'boolean')) invalid();
+  // Older clients only send categories. They must not opt in a product or undo
+  // a saved master choice while changing one of those categories.
+  return { enabled: Object.hasOwn(value, 'enabled') ? value.enabled : previous.enabled === true,
+    ...Object.fromEntries(CATEGORIES.map(key => [key,value[key]])) };
 }
 function endpoint(value) {
   let url; try { url = new URL(value); } catch { invalid(); }

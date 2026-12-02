@@ -1353,21 +1353,30 @@ test("Hundo Daily winner retries retain the first inbox timestamps after refinal
   let now = NOW_MS;
   const firstGameAt = now + 60 * 60_000;
   const actor = { id: uuid(8161), name: "Winner" };
+  const opponent = { id: uuid(8162), name: "Opponent" };
   database.prepare(`INSERT INTO users
     (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
     VALUES (?, 'winner@example.test','winner@example.test','Winner','winner','active',1,1,1)`).run(actor.id);
+  database.prepare(`INSERT INTO users
+    (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+    VALUES (?, 'opponent@example.test','opponent@example.test','Opponent','opponent','active',1,1,1)`).run(opponent.id);
   const slate = { date: "2026-07-22", firstGameAt,
-    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" }] };
+    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" },
+      { id: "99", name: "Other Skater", position: "D", team: "EDM", opponent: "VAN" }] };
   const options = () => runtimeOptions(database, {
     securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
     dailyFeed: { getSchedule: async () => slate, getSlate: async () => slate,
-      getScores: async () => ({ final: true, pointsByPlayerId: {} }) },
+      getScores: async () => ({ final: true, pointsByPlayerId: { 88: 100, 99: 0 } }) },
   });
   let runtime = createTargetRuntime(options());
   let dailyDb;
   try {
-  const { room } = await runtime.daily.create({ actor, input: { name: "Final result", capacity: 1, slateDate: slate.date,
+  const { room } = await runtime.daily.create({ actor, input: { name: "Final result", capacity: 2, slateDate: slate.date,
     auctionStartsAt: new Date(firstGameAt - 30 * 60_000).toISOString() } });
+  runtime.daily.join({ actor: opponent, roomId: room.id });
+  now = firstGameAt - 30 * 60_000;
+  await runtime.daily.bid({ actor, roomId: room.id, input: { playerId: "88", amount: 1 } });
+  await runtime.daily.bid({ actor: opponent, roomId: room.id, input: { playerId: "99", amount: 1 } });
   now = firstGameAt + 31 * 60_000;
   await runtime.daily.runMaintenance();
   const win = database.prepare("SELECT * FROM notifications WHERE event_type='daily_room_won'").get();
@@ -1425,11 +1434,16 @@ test("Hundo Daily end retries preserve the original inbox after an earlier cap c
   let now = NOW_MS;
   const startsAt = now + 30 * 60_000, firstGameAt = startsAt + 30 * 60_000;
   const actor = { id: uuid(8171), name: "Manager" };
+  const opponent = { id: uuid(8173), name: "Opponent" };
   database.prepare(`INSERT INTO users
     (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
     VALUES (?, 'end-retry@example.test','end-retry@example.test','Manager','manager','active',1,1,1)`).run(actor.id);
+  database.prepare(`INSERT INTO users
+    (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+    VALUES (?, 'end-peer@example.test','end-peer@example.test','Opponent','opponent','active',1,1,1)`).run(opponent.id);
   const slate = { date: "2026-07-22", firstGameAt,
-    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" }] };
+    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" },
+      { id: "99", name: "Other Skater", position: "D", team: "EDM", opponent: "VAN" }] };
   const options = () => runtimeOptions(database, {
     securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
     dailyFeed: { getSchedule: async () => slate, getSlate: async () => slate,
@@ -1437,17 +1451,22 @@ test("Hundo Daily end retries preserve the original inbox after an earlier cap c
   });
   let runtime = createTargetRuntime(options()), dailyDb;
   try {
-    const { room } = await runtime.daily.create({ actor, input: { name: "Original end", capacity: 1,
+    const { room } = await runtime.daily.create({ actor, input: { name: "Original end", capacity: 2,
       slateDate: slate.date, auctionStartsAt: new Date(startsAt).toISOString() } });
+    runtime.daily.join({ actor: opponent, roomId: room.id });
     now = startsAt;
     await runtime.daily.bid({ actor, roomId: room.id, input: { playerId: "88", amount: 90 } });
+    await runtime.daily.bid({ actor: opponent, roomId: room.id, input: { playerId: "99", amount: 90 } });
     const deduplicationKey = `daily:end:${room.id}:${startsAt}:${actor.id}`;
     // Fixture representing an older release's delivered natural-deadline event,
     // with its sidecar acknowledgement lost before the new closure rule existed.
-    runtime.repositories.notificationWriter.insert({ id: uuid(8172), userId: actor.id, leagueId: null,
-      eventType: "daily_auction_ended", messageDataJson: JSON.stringify({ roomId: room.id, roomName: room.name, auctionStartsAt: room.auctionStartsAt }),
-      relatedFeature: "daily", relatedRecordId: room.id, deliveryStatus: "delivered", createdAtMs: firstGameAt,
-      deliveredAtMs: firstGameAt + 1000, deduplicationKey });
+    const opponentDeduplicationKey = `daily:end:${room.id}:${startsAt}:${opponent.id}`;
+    for (const [recipient, id, key] of [[actor, uuid(8172), deduplicationKey], [opponent, uuid(8174), opponentDeduplicationKey]]) {
+      runtime.repositories.notificationWriter.insert({ id, userId: recipient.id, leagueId: null,
+        eventType: "daily_auction_ended", messageDataJson: JSON.stringify({ roomId: room.id, roomName: room.name, auctionStartsAt: room.auctionStartsAt }),
+        relatedFeature: "daily", relatedRecordId: room.id, deliveryStatus: "delivered", createdAtMs: firstGameAt,
+        deliveredAtMs: firstGameAt + 1000, deduplicationKey: key });
+    }
     database.prepare("UPDATE notifications SET read_at_ms=?,version=version+1 WHERE id=?").run(firstGameAt + 2000, uuid(8172));
     const inboxBefore = database.prepare("SELECT * FROM notifications ORDER BY id").all();
     runtime.close();
@@ -1461,7 +1480,8 @@ test("Hundo Daily end retries preserve the original inbox after an earlier cap c
     await runtime.daily.runMaintenance();
     assert.deepEqual(database.prepare("SELECT * FROM notifications ORDER BY id").all(), inboxBefore,
       "Retry preserves original content, timestamps, read state and version without another inbox item");
-    const acknowledged = { ...info, earlyClosureAt: startsAt + 5 * 60_000, notificationReceipts: [deduplicationKey] };
+    const acknowledged = { ...info, earlyClosureAt: startsAt + 5 * 60_000,
+      notificationReceipts: [deduplicationKey, opponentDeduplicationKey] };
     assert.deepEqual(JSON.parse(read().info), acknowledged);
     assert.deepEqual({ ...read(), info: before.info }, { ...before }, "Only normal closure metadata and the missing receipt change");
     await runtime.daily.runMaintenance();
@@ -1480,6 +1500,84 @@ test("Hundo Daily end retries preserve the original inbox after an earlier cap c
   }
 });
 
+test("Hundo Daily voids noncontests before scoring and exposes no awards through authenticated HTTP", async t => {
+  const database = createDatabase(t);
+  let now = NOW_MS, scoreCalls = 0;
+  const startsAt = now + 30 * 60_000, firstGameAt = startsAt + 30 * 60_000;
+  const host = { id: uuid(8181), name: "Host" }, guest = { id: uuid(8182), name: "Guest" };
+  const insert = database.prepare(`INSERT INTO users
+    (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+    VALUES (?,?,?,?,?,'active',1,1,1)`);
+  for (const actor of [host, guest]) insert.run(actor.id, actor.name.toLowerCase() + "@example.test", actor.name.toLowerCase() + "@example.test",
+    actor.name, actor.name.toLowerCase());
+  const usersBefore = database.prepare("SELECT * FROM users ORDER BY id").all();
+  const slate = { date: "2026-07-22", firstGameAt,
+    players: [{ id: "88", name: "First Skater", position: "C", team: "VAN", opponent: "EDM" },
+      { id: "99", name: "Second Skater", position: "D", team: "EDM", opponent: "VAN" }] };
+  const runtime = createTargetRuntime(runtimeOptions(database, {
+    securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
+    dailyFeed: { getSchedule: async () => slate, getSlate: async () => slate,
+      getScores: async () => { scoreCalls++; return { final: true, pointsByPlayerId: { 88: 100, 99: 0 } }; } },
+  }));
+  let reader;
+  try {
+    const base = await startRuntimeApp(t, runtime);
+    const session = runtime.services.sessionService.issueForUser({ userId: host.id });
+    const headers = browserHeaders({ Cookie: runtime.transport.sessionCookie.name + "=" + session.rawSessionToken });
+    const get = async (route, status = 200) => {
+      const response = await fetch(base + "/api/v1/daily/" + route, { headers });
+      assert.equal(response.status, status, route);
+      return (await response.json()).data;
+    };
+    const rooms = [];
+    for (const name of ["Empty", "Solo", "One roster", "Contested"]) {
+      const { room } = await runtime.daily.create({ actor: host, input: { name, capacity: 2, slateDate: slate.date,
+        auctionStartsAt: new Date(startsAt).toISOString() } });
+      rooms.push(room);
+      if (name !== "Solo") runtime.daily.join({ actor: guest, roomId: room.id });
+    }
+    now = startsAt;
+    for (const room of rooms.slice(2)) await runtime.daily.bid({ actor: host, roomId: room.id,
+      input: { playerId: "88", amount: 2 } });
+    await runtime.daily.bid({ actor: guest, roomId: rooms[2].id, input: { playerId: "88", amount: 1 } });
+    await runtime.daily.bid({ actor: guest, roomId: rooms[3].id, input: { playerId: "99", amount: 1 } });
+    for (const room of rooms) assert.equal((await get("rooms/" + room.id)).room.phase, room.name === "Solo" ? "void" : "auction");
+    reader = new (require("node:sqlite").DatabaseSync)(database.name + ".hundo-daily.sqlite3", { readOnly: true });
+    const rows = () => reader.prepare("SELECT * FROM rooms ORDER BY id").all();
+    const beforeReads = rows();
+    now = firstGameAt;
+    for (const room of rooms.slice(0, 3)) {
+      const view = (await get("rooms/" + room.id)).room;
+      assert.equal(view.phase, "void"); assert.equal(view.voidReason, "insufficient_participation");
+      assert.deepEqual(view.winners, []); assert.deepEqual(view.availablePlayers, []);
+      await get("history/" + room.id, 404);
+    }
+    assert.equal((await get("rooms/" + rooms[3].id)).room.phase, "locked");
+    assert.deepEqual((await get("history")).rooms, []);
+    assert.deepEqual((await get("recent-winners")).rooms, []);
+    assert.deepEqual((await get("leaderboard")).entries, []);
+    assert.deepEqual(rows(), beforeReads, "Clock-derived void reads never write stored room records");
+    await runtime.daily.runMaintenance();
+    assert.equal(scoreCalls, 1, "Only the valid contest requests scoring");
+    for (const room of rooms.slice(0, 3)) {
+      const info = JSON.parse(rows().find(row => row.id === room.id).info);
+      assert.equal(info.void, true); assert.equal(info.voidReason, "insufficient_participation");
+      assert.notEqual(info.finished, true);
+      assert.deepEqual(info.winners || [], []);
+    }
+    assert.deepEqual((await get("history")).rooms.map(room => room.id), [rooms[3].id]);
+    assert.deepEqual((await get("recent-winners")).rooms.map(room => room.id), [rooms[3].id]);
+    assert.deepEqual((await get("leaderboard")).entries.map(entry => [entry.userId, entry.participations]),
+      [[host.id, 1], [guest.id, 1]]);
+    const wins = database.prepare("SELECT related_record_id FROM notifications WHERE event_type='daily_room_won'").all();
+    assert.deepEqual(wins, [{ related_record_id: rooms[3].id }]);
+    const after = rows();
+    await runtime.daily.runMaintenance();
+    assert.deepEqual(rows(), after, "Maintenance retries leave void rooms unchanged");
+    assert.deepEqual(database.prepare("SELECT * FROM users ORDER BY id").all(), usersBefore);
+  } finally { reader?.close(); runtime.close(); }
+});
+
 test("Hundo Daily plays a room through authenticated HTTP without changing season records", async (t) => {
   const database = createDatabase(t);
   seedComposedMatchupOccurrenceScope(database, 9000);
@@ -1494,7 +1592,7 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
     dailyFeed: {
       getSchedule: async date => date === slate.date ? slate : null,
-      getSlate: async () => slate, getScores: async () => ({ final, pointsByPlayerId: { "88": 325 } }),
+      getSlate: async () => slate, getScores: async () => ({ final, pointsByPlayerId: { "88": 325, "99": 0 } }),
       orderPlayerPool: async (date, players) => {
         assert.equal(date, slate.date);
         return [...players].reverse();
@@ -1578,7 +1676,7 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send("history?limit=51", host, null, 400);
     assert.deepEqual(await send("notifications", host), { notifications: [], unreadCount: 0 });
     const dailyPreferences = { enabled: true, reminder: true, start: true, idle: true, end: true, win: true, roomCreated: true };
-    assert.deepEqual(await send("notification-settings", host), { preferences: dailyPreferences });
+    assert.deepEqual(await send("notification-settings", host), { preferences: { ...dailyPreferences, enabled: false } });
     assert.deepEqual((await send("profile", host)).profile, { appearance: null });
     assert.equal(fs.existsSync(sidecar), false, "Profile GET cannot create the Daily sidecar");
     await send("profile", host, { appearance: null }, 403, { "X-CSRF-Token": "bad" });
@@ -1593,7 +1691,8 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send("notification-settings", host, { preferences: { enabled: true } }, 400);
     assert.deepEqual(await send("notification-settings", host, { preferences: { ...dailyPreferences, idle: false } }),
       { preferences: { ...dailyPreferences, idle: false } });
-    assert.deepEqual(await send("notification-settings", guest), { preferences: dailyPreferences });
+    assert.deepEqual(await send("notification-settings", guest), { preferences: { ...dailyPreferences, enabled: false } });
+    await send("notification-settings", guest, { preferences: dailyPreferences });
     const path = "rooms/" + room.id;
     assert.deepEqual(room.availablePlayers.map(({ injury, seasonStatistics, ...p }) => p), [slate.players[1], slate.players[0]]);
     assert.deepEqual((await send(path, host)).room.availablePlayers, room.availablePlayers);
@@ -1654,11 +1753,12 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     now = firstGameAt - 30 * 60_000;
     await send(path + "/bids", guest, { playerId: "88", amount: 8 });
     await send(path + "/bids", host, { playerId: "88", amount: 10 });
+    await send(path + "/bids", guest, { playerId: "99", amount: 1 });
     assert.equal((await send(path, guest)).room.auctions[0].bidCount, 2);
     const adminWatching = (await send(path, admin)).room;
     assert.equal(adminWatching.auctions[0].ownBid, null);
     assert.ok(adminWatching.members.every(member => member.reserved === null && member.availableCap === null));
-    const another = (await send("rooms", guest, { name: "Two", capacity: 3, allowSpectatorChat: true })).room;
+    const another = (await send("rooms", guest, { name: "Two", capacity: 3, allowSpectatorChat: true, mode: "practice" })).room;
     const otherPath = "rooms/" + another.id;
     assert.equal((await send(otherPath, host)).room.joined, false);
     assert.equal((await send(otherPath, host)).room.allowSpectatorChat, true);
@@ -1735,7 +1835,7 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send("history/" + another.id, guest, null, 404);
     const leaders = await send("leaderboard?sort=wins&direction=desc", guest);
     assert.deepEqual(leaders.entries.map(entry => [entry.username, entry.wins, entry.participations, entry.averageTeamSalary]),
-      [["Host", 1, 1, 10], ["Guest", 0, 1, 0]]);
+      [["Host", 1, 1, 10], ["Guest", 0, 1, 1]]);
     assert.deepEqual(snapshot(), before);
     assert.deepEqual(database.prepare("SELECT * FROM notifications WHERE related_feature IS NULL OR related_feature<>'daily' ORDER BY id").all(), priorNotifications);
   } finally { runtime.close(); }
@@ -8792,7 +8892,7 @@ for(const previousCursor of [0,2]) test(`guided reset preserves two-league push 
  const manager=managers[0].user_id;runtime.services.sessionService.issueForUser({userId:manager});
  const session=database.prepare('SELECT id FROM sessions WHERE user_id=?').get(manager);
  runtime.repositories.push.subscribe(manager,session.id,{endpoint:'https://fcm.googleapis.com/fcm/send/reset-fixture',keys:{p256dh:'fixture',auth:'fixture'}},NOW_MS-1000);
- runtime.repositories.push.savePreferences(manager,{trade_closed:true},NOW_MS);
+ runtime.repositories.push.savePreferences(manager,{enabled:true,trade_closed:true},NOW_MS);
  const subscription=database.prepare('SELECT id FROM push_subscriptions WHERE user_id=?').get(manager);
  for(const leagueId of [s.leagueId,other]){
   insert('push_deliveries',{id:uuid(leagueId===other?982051:982050),subscription_id:subscription.id,user_id:manager,league_id:leagueId,category:'trade_closed',event_key:'existing:'+leagueId,payload_json:'{}',guard_json:'{}',created_at_ms:NOW_MS,expires_at_ms:NOW_MS+3600000,next_attempt_at_ms:NOW_MS});

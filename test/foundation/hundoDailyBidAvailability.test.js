@@ -25,7 +25,11 @@ function fixture(t) {
     feed: { ...feed, getSlate: async () => slate } });
   t.after(() => service.close());
   return { feed, service, day, game, at: value => { now = value; }, offline: () => { offline = true; }, fetches: () => fetches,
-    create: async () => (await service.create({ actor: host, input: { name: "Availability", capacity: 2, slateDate: date } })).room };
+    create: async () => {
+      const { room } = await service.create({ actor: host, input: { name: "Availability", capacity: 2, slateDate: date } });
+      service.join({ actor: { id: "guest", name: "Guest" }, roomId: room.id });
+      return room;
+    } };
 }
 
 test("a brief provider outage accepts a bid using a recently verified schedule without extending its age", async t => {
@@ -78,7 +82,8 @@ test("a fresh earlier puck drop takes precedence over the previous auction deadl
   const request = { actor: host, roomId: room.id, input: { playerId: player.id, amount: 7 } };
   await assert.rejects(f.service.bid(request), { code: "DAILY_AUCTION_INACTIVE" });
   const result = f.service.room(request).room;
-  assert.equal(result.phase, "locked");
+  assert.equal(result.phase, "void");
+  assert.equal(result.voidReason, "insufficient_participation", "The earlier close settled an empty room");
   assert.deepEqual(result.auctions, []);
 });
 

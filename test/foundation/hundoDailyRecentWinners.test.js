@@ -11,7 +11,7 @@ const { WINNER_COMMENTS, createWinnerCommentCycle } = require("../../src/daily/d
 const minute = 60_000, day = 86_400_000, start = Date.parse("2026-11-29T20:30:00Z");
 const host = { id: "host", name: "Host" }, guest = { id: "guest", name: "Guest" };
 const slate = { date: "2026-11-29", firstGameAt: start + 30 * minute,
-  players: [{ id: "1", name: "Skater", position: "F", team: "VAN", opponent: "SEA" }] };
+  players: ["1", "2"].map(id => ({ id, name: "Skater " + id, position: "F", team: "VAN", opponent: "SEA" })) };
 
 function fixture(t, roomNames = ["Tie"], finalize = true, extraOptions = {}) {
   const directory = fs.mkdtempSync(path.join(__dirname, ".daily-recent-"));
@@ -25,14 +25,25 @@ function fixture(t, roomNames = ["Tie"], finalize = true, extraOptions = {}) {
     store.joinRoom({ actor: guest, roomId: room.id });
     return room;
   });
+  now = start;
+  for (const room of rooms) {
+    store.bid({ actor: host, roomId: room.id, playerId: "1", amount: 1 });
+    store.bid({ actor: guest, roomId: room.id, playerId: "2", amount: 1 });
+  }
   now = start + 30 * minute;
-  if (finalize) for (const room of rooms) store.updateScores({ roomId: room.id, final: true, pointsByPlayerId: {} });
+  if (finalize) for (const room of rooms) store.updateScores({ roomId: room.id, final: true, pointsByPlayerId: { "1": 0, "2": 0 } });
   const db = new DatabaseSync(filename);
   const info = id => JSON.parse(db.prepare("SELECT info FROM rooms WHERE id=?").get(id).info);
   t.after(() => { db.close(); store.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   return { filename, rooms, names, db, info, now: () => now, at: value => { now = value; },
     get store() { return store; },
-    edit(id, change) { const value = info(id); change(value); db.prepare("UPDATE rooms SET info=? WHERE id=?").run(JSON.stringify(value), id); },
+    edit(id, change) {
+      const value = info(id); change(value);
+      // Date-boundary fixtures retain lots awarded before their moved completion.
+      const play = JSON.parse(db.prepare("SELECT play FROM rooms WHERE id=?").get(id).play);
+      if (Number.isSafeInteger(value.finishedAt)) for (const lot of play.lots) lot.endsAt = Math.min(lot.endsAt, value.finishedAt);
+      db.prepare("UPDATE rooms SET info=?,play=? WHERE id=?").run(JSON.stringify(value), JSON.stringify(play), id);
+    },
     reopen() { store.close(); store = createDailyStore({ ...options, existingOnly: true }); },
   };
 }
@@ -52,7 +63,7 @@ test("each tied winner receives one approved comment in the finalization transac
     f.store.listRecentWinners({ actor: host }).rooms[0].winners.map(winner => winner.comment),
   ];
   for (const value of readComments()) assert.deepEqual(value, comments);
-  f.store.updateScores({ roomId, final: true, pointsByPlayerId: {} });
+  f.store.updateScores({ roomId, final: true, pointsByPlayerId: { "1": 0, "2": 0 } });
   assert.deepEqual(f.info(roomId), saved, "Finalization retries cannot reroll or rewrite the result");
   f.names.set(host.id, "Renamed winner");
   assert.equal(f.store.listRecentWinners({ actor: host }).rooms[0].winners[0].name, "Renamed winner");
@@ -73,10 +84,10 @@ test("failed finalization rolls back winner comments with the rest of the room r
   const f = fixture(t, ["Atomic"], false), roomId = f.rooms[0].id;
   const before = f.db.prepare("SELECT * FROM rooms WHERE id=?").get(roomId);
   f.db.exec("CREATE TRIGGER reject_result BEFORE UPDATE OF info ON rooms BEGIN SELECT RAISE(ABORT,'test result failure'); END");
-  assert.throws(() => f.store.updateScores({ roomId, final: true, pointsByPlayerId: {} }), /test result failure/);
+  assert.throws(() => f.store.updateScores({ roomId, final: true, pointsByPlayerId: { "1": 0, "2": 0 } }), /test result failure/);
   assert.deepEqual(f.db.prepare("SELECT * FROM rooms WHERE id=?").get(roomId), before);
   f.db.exec("DROP TRIGGER reject_result");
-  f.store.updateScores({ roomId, final: true, pointsByPlayerId: {} });
+  f.store.updateScores({ roomId, final: true, pointsByPlayerId: { "1": 0, "2": 0 } });
   assert.ok(f.info(roomId).winners.every(winner => WINNER_COMMENTS.includes(winner.comment)));
 });
 
