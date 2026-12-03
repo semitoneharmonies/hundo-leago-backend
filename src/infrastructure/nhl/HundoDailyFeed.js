@@ -238,16 +238,27 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
   async function report(resource, ids) {
     const schedule = resource === "game";
     const property = schedule ? "id" : "gameId";
-    const query = new URLSearchParams({ cayenneExp: property + " in (" + ids.join(",") + ")", start: "0", limit: "100",
-      sort: JSON.stringify((schedule ? ["id"] : ["gameId", "playerId"]).map(property => ({ property, direction: "ASC" }))) });
-    if (!schedule) {
-      query.set("isAggregate", "false");
-      query.set("isGame", "true");
+    const gameIds = ids.map(nhlId);
+    check(gameIds.length > 0 && gameIds.length <= 64 && new Set(gameIds).size === gameIds.length);
+    const rows = [];
+    // NHL game lookups reject batch filters. Fetch each game with equality,
+    // retaining the shared request limit and complete-batch cache.
+    for (const id of gameIds) {
+      const query = new URLSearchParams({ cayenneExp: property + "=" + id, start: "0", limit: "100",
+        sort: JSON.stringify((schedule ? ["id"] : ["gameId", "playerId"]).map(property => ({ property, direction: "ASC" }))) });
+      if (!schedule) {
+        query.set("isAggregate", "false");
+        query.set("isGame", "true");
+      }
+      const page = await json(STATS + "/" + resource + "?" + query);
+      // One game's reports fit in one page. Never accept a partial page or a
+      // provider response that silently ignored the requested game identity.
+      check(Array.isArray(page?.data) && Number.isSafeInteger(page.total) && page.total >= 0 &&
+        page.data.length === page.total && page.total <= 100 &&
+        (!schedule || page.total === 1) && page.data.every(row => String(row?.[property]) === id));
+      rows.push(...page.data);
     }
-    const page = await json(STATS + "/" + resource + "?" + query);
-    // Batches have at most two games (at most 80 skater rows), so any pagination is unexpected.
-    check(Array.isArray(page?.data) && page.data.length === page.total && page.total <= 100);
-    return page.data;
+    return rows;
   }
 
   async function completedStats(games) {

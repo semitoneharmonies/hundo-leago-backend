@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const Database = require("better-sqlite3");
 const { migrateDatabase } = require("../../src/infrastructure/database/migrate");
 const { createNhlCompletedGameAdapter, PROVIDER_NAME, easternStart } = require("../../src/infrastructure/nhl/NhlCompletedGameAdapter");
+const { seasonScheduleResponse } = require("../helpers/nhlSeasonScheduleFixture");
 const { createLiveStatisticsService } = require("../../src/application/services/statistics/createLiveStatisticsService");
 const { createSqliteStatisticsRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteStatisticsRepository");
 const { createSqliteMatchupLockRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteMatchupLockRepository");
@@ -112,7 +113,10 @@ test("NHL completed-game source carries an accelerated week through locks, late 
     calls+=1;
     if(offline) return {ok:false,status:503};
     const url=new URL(uri);let data;
-    if(url.pathname.endsWith("/game")) data={data:games.map((game)=>({...game,gameStateId:final(game)?7:now>=game.startsAtMs+3*HOUR?6:now>=game.startsAtMs?3:1})),total:games.length};
+    const currentGames=games.map(game=>({...game,gameStateId:final(game)?7:now>=game.startsAtMs+3*HOUR?6:now>=game.startsAtMs?3:1}));
+    const schedule=seasonScheduleResponse(url,currentGames);
+    if(schedule)data=schedule;
+    else if(url.pathname.endsWith("/game")){const selected=currentGames.filter(game=>String(game.id)===url.searchParams.get("cayenneExp").slice(3));data={data:selected,total:selected.length};}
     else if(url.pathname.endsWith("/summary")) {
       const selected=url.searchParams.get("cayenneExp").match(/\d{10}/g).map(Number);
       const rows=games.filter((game)=>selected.includes(game.id)).flatMap(stats).sort((a,b)=>a.playerId-b.playerId||a.gameId-b.gameId);

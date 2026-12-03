@@ -2,8 +2,9 @@ const { createHash } = require("node:crypto");
 const { assertNhlSeasonKey } = require("../../domain/statistics/statisticsPolicy");
 const { EXPANDED_SCORING_VERSION, usesExpandedScoring, emptyScoringStats, addScoringStats } = require("../../domain/statistics/expandedScoringPolicy");
 const { normalizeExpandedReports } = require("./normalizeExpandedReports");
-const { canReuseCompletedGame, completedGameEntry } = require("../../domain/statistics/completedGameCachePolicy");
+const { canReuseCompletedGame, completedGameEntry, matchesCompletedGame } = require("../../domain/statistics/completedGameCachePolicy");
 const { normalizeNhlGameCollection } = require("../../domain/statistics/nhlGameCollectionPolicy");
+const { readNhlSeasonSchedule } = require("./NhlSeasonSchedule");
 
 const PROVIDER_NAME = "nhl-completed-games";
 const PLAYER_IDENTITY_PROVIDER = "nhl";
@@ -88,29 +89,34 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
     }
   }
 
-  async function pages(resource, expression, { aggregate = false, pageSize = 100 } = {}) {
+  async function pages(resource, expression) {
     const sort = resource === "game"
       ? [{ property: "id", direction: "ASC" }]
       : [{ property: "playerId", direction: "ASC" }, { property: "gameId", direction: "ASC" }];
-    async function readPage(start, expectedTotal = null) {
-      const query = new URLSearchParams({ start: String(start), limit: String(pageSize), cayenneExp: expression, sort: JSON.stringify(sort) });
-      if (resource !== "game") { query.set("isAggregate", String(aggregate)); query.set("isGame", "true"); }
-      const page = await json(`${STATS_ORIGIN}/stats/rest/en/${resource}?${query}`);
-      integer(page?.total, "page total");
-      if (page.total > 200_000) fail("The NHL response exceeded its bounded page count.");
-      if (!Array.isArray(page.data) || (expectedTotal !== null && page.total !== expectedTotal)) fail("NHL pagination changed during the refresh.");
-      if (page.data.length !== Math.min(pageSize, page.total - start)) fail("The NHL response is incomplete.");
-      return page;
+    const limit = resource === "game" ? 1 : 100;
+    const query = new URLSearchParams({ start: "0", limit: String(limit), cayenneExp: expression, sort: JSON.stringify(sort) });
+    if (resource !== "game") { query.set("isAggregate", "false"); query.set("isGame", "true"); }
+    const page = await json(`${STATS_ORIGIN}/stats/rest/en/${resource}?${query}`);
+    integer(page?.total, "page total");
+    // An ignored equality filter must not fan out into a whole-season read.
+    if (page.total > limit || (resource === "game" && page.total !== 1)) fail("The NHL single-game response exceeded its expected coverage.");
+    if (!Array.isArray(page.data) || page.data.length !== page.total) fail("The NHL response is incomplete.");
+    return page.data;
+  }
+
+  async function perGameReports(resource, games) {
+    const rows = [];
+    // The provider currently accepts single equality filters only. Keep the
+    // fan-out bounded and reject a response containing another game's rows.
+    for (let offset = 0; offset < games.length; offset += 4) {
+      const batch = await Promise.all(games.slice(offset, offset + 4).map(async game => {
+        const result = await pages(resource, `gameId=${game.id}`);
+        if (result.some(row => String(row.gameId) !== game.id)) fail("NHL statistics include an unrequested game.");
+        return result;
+      }));
+      rows.push(...batch.flat());
     }
-    const first = await readPage(0);
-    const result = [...first.data];
-    // Bounded parallel reads keep a complete season within the capture window.
-    for (let start = pageSize; start < first.total; start += pageSize * 4) {
-      const offsets = [start, start + pageSize, start + pageSize * 2, start + pageSize * 3].filter((offset) => offset < first.total);
-      const batch = await Promise.all(offsets.map((offset) => readPage(offset, first.total)));
-      for (const page of batch) result.push(...page.data);
-    }
-    return result;
+    return rows;
   }
 
   async function boxscore(game, season) {
@@ -159,16 +165,45 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
       if (expanded) expandedTotals.set(id, emptyScoringStats());
     }
     for (const required of requiredPlayers) if (!totals.has(identity(required.providerPlayerId))) fail("A required NHL player is missing from the catalog.");
-    const rawGames = await pages("game", `season=${season} and gameType=2`);
-    if (rawGames.length === 0) fail("The NHL season schedule is unavailable.");
+    const schedule = await readNhlSeasonSchedule({ season, nowMs: startedAtMs, json });
+    const cachedGames = completedGameCache?.read({ season, expanded }) || new Map();
+    const scheduledIds = new Set(schedule.map(game => game.id));
+    for (const [gameId, entry] of cachedGames) {
+      if (scheduledIds.has(gameId)) continue;
+      let validated = false;
+      try {
+        const [id, startsAtMs, homeTeamId, awayTeamId] = JSON.parse(entry.identity);
+        validated = id === gameId && Number.isSafeInteger(startsAtMs) && Number.isSafeInteger(entry.checkedAtMs) &&
+          entry.checkedAtMs >= startsAtMs && entry.checkedAtMs <= startedAtMs && entry.data?.rows?.length > 0 &&
+          (!expanded || entry.data?.categories?.length > 0) && matchesCompletedGame({ entry,
+            game: { id, startsAtMs, homeTeamId, awayTeamId }, season, expanded });
+      } catch { /* Invalid cache entries cannot establish completed-game proof. */ }
+      if (validated) fail("The NHL season schedule omitted a previously collected game.");
+    }
     const games = new Map();
-    for (const row of rawGames) {
-      const id = identity(row.id);
-      if (String(row.season) !== season || row.gameType !== 2 || games.has(id)) fail("NHL schedule identities are inconsistent.");
-      games.set(id, { id, startsAtMs: easternStart(row.easternStartTime), homeTeamId: identity(row.homeTeamId), awayTeamId: identity(row.visitingTeamId), final: row.gameStateId === 7, awaitingOfficialStatistics: row.gameStateId === 6 });
+    for (let offset = 0; offset < schedule.length; offset += 4) {
+      const batch = await Promise.all(schedule.slice(offset, offset + 4).map(async scheduled => {
+        const { id, startsAtMs, homeTeamId, awayTeamId } = scheduled;
+        const game = { id, startsAtMs, homeTeamId, awayTeamId, final: false, awaitingOfficialStatistics: false };
+        // A previous validated state-7 capture remains reusable only under the
+        // existing correction deadline and a fresh matching OFF schedule.
+        if (scheduled.gameState === "OFF" && scheduled.gameScheduleState === "OK" &&
+            canReuseCompletedGame({ entry: cachedGames.get(id), game: { ...game, final: true }, season, expanded, nowMs: startedAtMs })) {
+          return { ...game, final: true };
+        }
+        if (startsAtMs > startedAtMs && ["FUT", "PRE"].includes(scheduled.gameState)) return game;
+        const rows = await pages("game", `id=${id}`);
+        const row = rows[0];
+        if (rows.length !== 1 || identity(row?.id) !== id || String(row.season) !== season || row.gameType !== 2 ||
+            easternStart(row.easternStartTime) !== startsAtMs || identity(row.homeTeamId) !== homeTeamId ||
+            identity(row.visitingTeamId) !== awayTeamId || !Number.isSafeInteger(row.gameStateId)) {
+          fail("NHL schedule identities are inconsistent.");
+        }
+        return { ...game, final: row.gameStateId === 7, awaitingOfficialStatistics: row.gameStateId === 6 };
+      }));
+      for (const game of batch) games.set(game.id, game);
     }
     const completed = [...games.values()].filter((game) => game.final);
-    const cachedGames = completedGameCache?.read({ season, expanded }) || new Map();
     const cacheUpdates = [];
     const appearancesByPlayer = new Map();
     if (completed.some((game) => game.startsAtMs > startedAtMs)) fail("A completed NHL game starts in the future.");
@@ -178,10 +213,7 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
       const reusable = batch.filter(game => canReuseCompletedGame({ entry: cachedGames.get(game.id), game, season, expanded, nowMs: startedAtMs }));
       const reusableIds = new Set(reusable.map(game => game.id));
       const fetchBatch = batch.filter(game => !reusableIds.has(game.id));
-      const expression = `gameId in (${fetchBatch.map(({ id }) => id).join(",")})`;
-      // NHL reports cap responses at 100 rows even when a larger limit is requested.
-      const pageOptions = { pageSize: 100 };
-      const freshRows = fetchBatch.length ? await pages("skater/summary", expression, pageOptions) : [];
+      const freshRows = await perGameReports("skater/summary", fetchBatch);
       const rows = [...freshRows, ...reusable.flatMap(game => cachedGames.get(game.id).data.rows)]
         .sort((a, b) => a.playerId - b.playerId || a.gameId - b.gameId);
       if (rows.length === 0) fail("Completed NHL games have no statistics.");
@@ -191,10 +223,10 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
       if (expanded && fetchBatch.length) {
         // Recent games are reread on every capture; cached historical games are
         // periodically reconciled for corrections without duplicating API work.
-        const realtime = await pages("skater/realtime", expression, pageOptions);
-        const scoring = await pages("skater/scoringpergame", expression, pageOptions);
-        const penalties = await pages("skater/penalties", expression, pageOptions);
-        const penaltyShots = await pages("skater/penaltyShots", expression, pageOptions);
+        const realtime = await perGameReports("skater/realtime", fetchBatch);
+        const scoring = await perGameReports("skater/scoringpergame", fetchBatch);
+        const penalties = await perGameReports("skater/penalties", fetchBatch);
+        const penaltyShots = await perGameReports("skater/penaltyShots", fetchBatch);
         const penaltyShotLandings = [];
         for (const gameId of new Set(penaltyShots.filter((row) => row.penaltyShotsGoals > 0).map((row) => String(row.gameId)))) {
           const landing = await json(`${WEB_ORIGIN}/v1/gamecenter/${gameId}/landing`);

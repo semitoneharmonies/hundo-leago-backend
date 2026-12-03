@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { spawnSync } = require("node:child_process");
+const { seasonScheduleResponse } = require("../helpers/nhlSeasonScheduleFixture");
 const { loadBackupConfig } = require("../../src/config/loadBackupConfig");
 const { createObjectStorageAdapter } = require("../../src/infrastructure/backups/createObjectStorageAdapter");
 const { openDatabase, openReadonlyDatabase } = require("../../src/infrastructure/database/connection");
@@ -2735,11 +2736,14 @@ test("an expired restored completed-game occurrence replays once through the rea
     const statisticsRepository = createSqliteStatisticsRepository({ database });
     const provider = createNhlCompletedGameAdapter({ nowMs: () => now, readCatalogPlayers: () => statisticsRepository.readNhlCatalogPlayers(),
       retryDelay: async () => {}, fetchImpl: async uri => {
-        const url = new URL(uri); requests.push(url.href); assert.equal(url.origin, "https://api.nhle.com");
+        const url = new URL(uri); requests.push(url.href);
+        const schedule = seasonScheduleResponse(url, [game]);
+        if (schedule) return { ok: true, json: async () => structuredClone(schedule) };
+        assert.equal(url.origin, "https://api.nhle.com");
         assert.equal(url.searchParams.get("start"), "0");
         const games = url.pathname === "/stats/rest/en/game";
         assert.ok(games || url.pathname === "/stats/rest/en/skater/summary");
-        assert.equal(url.searchParams.get("cayenneExp"), games ? "season=20272028 and gameType=2" : "gameId in (2027020001)");
+        assert.equal(url.searchParams.get("cayenneExp"), games ? "id=2027020001" : "gameId=2027020001");
         const data = games ? [game] : skaters;
         return { ok: true, json: async () => ({ total: data.length, data: structuredClone(data) }) };
       } });
@@ -2752,7 +2756,7 @@ test("an expired restored completed-game occurrence replays once through the rea
   try {
     const before = allRows(database), hold = database.prepare("SELECT * FROM application_metadata WHERE metadata_key=?").get(RECOVERY_HOLD_KEY);
     const result = await worker(database).run(); assert.equal(result.status, "succeeded", JSON.stringify(result));
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 6);
     const job = database.prepare("SELECT * FROM job_runs WHERE id=?").get(oldLease.id);
     assert.equal(job.status, "succeeded"); assert.equal(job.attempt_count, 2); assert.equal(job.version, oldLease.version + 3);
     assert.equal(job.occurrence_key, oldLease.occurrence_key); assert.equal(job.scheduled_for_ms, oldLease.scheduled_for_ms);
@@ -2774,7 +2778,7 @@ test("an expired restored completed-game occurrence replays once through the rea
     assert.deepEqual(database.pragma("foreign_key_check"), []);
     database.close(); database = open();
     const restarted = database.serialize(); assert.equal((await worker(database).run()).status, "skipped");
-    assert.equal(requests.length, 2); assert.deepEqual(database.serialize(), restarted);
+    assert.equal(requests.length, 6); assert.deepEqual(database.serialize(), restarted);
     assert.equal(database.prepare("SELECT total_changes() n").get().n, 0);
   } finally { if (database.open) database.close(); }
   assert.equal(readHash(prepared.preparedDatabasePath), preparedHash);
@@ -2813,7 +2817,10 @@ test("reviewed statistics recovery executes only its exact occurrence in a new h
   const skaters = Array.from({ length: 36 },(_,index) => ({ playerId: 8478000+index,gameId: game.id,homeRoad: index<18?"H":"R",
     gamesPlayed: 1,goals: index===0?2:0,assists: index===0?1:0,points: index===0?3:0 }));
   const fetchImpl = async uri => {
-    const url = new URL(uri); requests.push(url.href); assert.equal(url.origin,"https://api.nhle.com");
+    const url = new URL(uri); requests.push(url.href);
+    const schedule = seasonScheduleResponse(url, [game]);
+    if (schedule) return { ok: true, json: async () => structuredClone(schedule) };
+    assert.equal(url.origin,"https://api.nhle.com");
     const games = url.pathname === "/stats/rest/en/game";
     assert.ok(games || url.pathname === "/stats/rest/en/skater/summary");
     const data = games?[game]:skaters;
@@ -2826,7 +2833,7 @@ test("reviewed statistics recovery executes only its exact occurrence in a new h
     minimumPlayerCount: catalog.length,fetchImpl };
   const outputDirectory = path.join(input.temporaryRoot,"statistics-operation-output");
   const report = await prepareRecoveryStatisticsReconciliation({ ...options,outputDirectory });
-  assert.equal(requests.length,2); assert.equal(report.status,"statistics-reconciled-held");
+  assert.equal(requests.length,6); assert.equal(report.status,"statistics-reconciled-held");
   assert.equal(report.activationReady,false); assert.equal(report.completedJobId,row.id);
   assert.equal(report.unresolvedJobs,plan.unresolvedJobs-1); assert.equal(report.unresolvedMessages,plan.unresolvedMessages);
   assert.equal(report.otherJobs,"unchanged-and-held");
@@ -2878,17 +2885,17 @@ test("reviewed statistics recovery executes only its exact occurrence in a new h
       error => /^RECOVERY_STATISTICS_/.test(error.code) && !error.message.includes(PRIVATE_VALUE));
     if (suffix!=="repeat") assert.equal(fs.existsSync(target),false);
   }
-  assert.equal(requests.length,2);
+  assert.equal(requests.length,6);
   const tampered = path.join(input.temporaryRoot,"statistics-operation-unrelated-write");
   await assert.rejects(() => prepareRecoveryStatisticsReconciliation({ ...options,outputDirectory: tampered,
     beforeReceipt: db => db.prepare("UPDATE leagues SET name='invalid recovery write' WHERE id=?").run(fixtureId("league:leagueA")) }),
     { code: "RECOVERY_STATISTICS_POSTCHECK_FAILED" });
-  assert.equal(requests.length,4); assert.equal(fs.existsSync(tampered),false);
+  assert.equal(requests.length,12); assert.equal(fs.existsSync(tampered),false);
   const changedStatistics = path.join(input.temporaryRoot,"statistics-operation-changed-statistics");
   await assert.rejects(() => prepareRecoveryStatisticsReconciliation({ ...options,outputDirectory: changedStatistics,
     beforeReceipt: db => db.prepare("UPDATE player_stat_totals SET fantasy_points_hundredths=fantasy_points_hundredths+50 WHERE nhl_season_key=?").run(nhlSeasonKey) }),
     error => ["RECOVERY_STATISTICS_POSTCHECK_FAILED","RECOVERY_STATISTICS_FAILED"].includes(error.code));
-  assert.equal(requests.length,6); assert.equal(fs.existsSync(changedStatistics),false);
+  assert.equal(requests.length,18); assert.equal(fs.existsSync(changedStatistics),false);
   const unavailable = path.join(input.temporaryRoot,"statistics-operation-provider-unavailable");
   await assert.rejects(() => prepareRecoveryStatisticsReconciliation({ ...options,outputDirectory: unavailable,
     fetchImpl: async () => ({ ok: false,status: 400 }) }),{ code: "RECOVERY_STATISTICS_FAILED" });
@@ -2904,7 +2911,7 @@ test("reviewed statistics recovery executes only its exact occurrence in a new h
   assert.deepEqual(reviewed.plan,plan);
   const preload = path.join(commandRoot,"captured-http.cjs");
   write("responses.json",{ game,skaters });
-  fs.writeFileSync(preload,'const assert=require("node:assert/strict"),data=require("./responses.json"); globalThis.fetch=async uri=>{const url=new URL(uri); assert.equal(url.origin,"https://api.nhle.com"); const games=url.pathname==="/stats/rest/en/game"; assert(games||url.pathname==="/stats/rest/en/skater/summary"); const rows=games?[data.game]:data.skaters; return {ok:true,json:async()=>({total:rows.length,data:rows})};};\n',{ flag: "wx" });
+  fs.writeFileSync(preload,'const assert=require("node:assert/strict"),data=require("./responses.json"),{seasonScheduleResponse}=require('+JSON.stringify(path.resolve(__dirname,"../helpers/nhlSeasonScheduleFixture.js"))+'); globalThis.fetch=async uri=>{const url=new URL(uri); const schedule=seasonScheduleResponse(url,[data.game]); if(schedule)return {ok:true,json:async()=>schedule}; assert.equal(url.origin,"https://api.nhle.com"); const games=url.pathname==="/stats/rest/en/game"; assert(games||url.pathname==="/stats/rest/en/skater/summary"); const rows=games?[data.game]:data.skaters; return {ok:true,json:async()=>({total:rows.length,data:rows})};};\n',{ flag: "wx" });
   const commandRequest = { requestVersion: 1,credentialPreparationPath,preparedDatabasePath: prepared.preparedDatabasePath,
     candidateReviewPath: write("candidate-review.json",reviewed),decisionPath: write("decision.json",review),
     executedAtMs: now,temporaryRoot: input.temporaryRoot,outputDirectory: path.join(input.temporaryRoot,"statistics-command-output"),minimumPlayerCount: catalog.length };
