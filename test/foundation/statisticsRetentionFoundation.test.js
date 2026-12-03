@@ -88,6 +88,25 @@ test("cache replaces only its own game entries and survives repository recreatio
   assert.equal(db.prepare("SELECT count(*) n FROM nhl_completed_game_cache").get().n, 1);
 });
 
+test("single-game cache reads isolate season, game and scoring mode without changing storage", t => {
+  const { db } = fixture(t);
+  const repo = createSqliteCompletedGameCacheRepository({ database: db });
+  const make = (season, gameId, expanded) => ({ gameId, ...completedGameEntry({
+    game: { id: gameId, startsAtMs: 1, homeTeamId: "1", awayTeamId: "2" },
+    season, expanded, checkedAtMs: NOW, data: { rows: [{ gameId }], categories: [] },
+  }) });
+  const entries = [make("20262027", "2026020001", true), make("20262027", "2026020002", true),
+    make("20252026", "2026020001", true), make("20262027", "2026020001", false)];
+  repo.save(entries);
+  const before = db.serialize();
+  for (const entry of entries) {
+    assert.deepEqual(repo.readGame({ season: entry.season, expanded: entry.expanded, gameId: entry.gameId }), entry);
+  }
+  assert.equal(repo.readGame({ season: "20262027", expanded: true, gameId: "missing" }), null);
+  assert.equal(repo.readGame({ season: "20272028", expanded: true, gameId: "2026020001" }), null);
+  assert.deepEqual(db.serialize(), before);
+});
+
 test("retention removes a sealed expanded payload atomically while preserving referenced expanded scores", t => {
   const { db, refresh, pin, repo } = fixture(t);
   db.prepare("INSERT INTO player_external_ids (id,player_id,provider,external_value,created_at_ms) VALUES (?,?,'nhl','101',1)").run(uuid(3), uuid(2));

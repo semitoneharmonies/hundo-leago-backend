@@ -149,12 +149,7 @@ function validateRosterMove(input) {
     NORMAL_CATEGORIES,
     ROSTER_MOVEMENT_CODES.categoryInvalid
   );
-  if (
-    expectedSourceCategory === destinationCategory ||
-    (expectedSourceCategory !== "Prospect" &&
-      expectedSourceCategory !== "Active" &&
-      destinationCategory !== "Active")
-  ) {
+  if (expectedSourceCategory === destinationCategory) {
     fail(ROSTER_MOVEMENT_CODES.transitionInvalid);
   }
   const destinationPositionGroup = oneOf(

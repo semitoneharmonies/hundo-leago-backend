@@ -128,12 +128,19 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     requireActor(actor);
     return { appearance: appearance(actor.id) };
   }
+  function savedNotificationPreferences(userId) {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='daily_notification_preferences'").get()) return null;
+    return db.prepare("SELECT preferences FROM daily_notification_preferences WHERE user_id=?").get(userId) ?? null;
+  }
   function notificationPreferences(userId) {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='daily_notification_preferences'").get()) return { ...DEFAULT_DAILY_PREFERENCES };
-    const row = db.prepare("SELECT preferences FROM daily_notification_preferences WHERE user_id=?").get(userId);
+    const row = savedNotificationPreferences(userId);
     return { ...DEFAULT_DAILY_PREFERENCES, ...(row ? JSON.parse(row.preferences) : {}) };
   }
-  function getNotificationSettings({ actor }) { requireActor(actor); return { preferences: notificationPreferences(actor.id) }; }
+  function getNotificationSettings({ actor }) {
+    requireActor(actor);
+    const row = savedNotificationPreferences(actor.id);
+    return { preferences: { ...DEFAULT_DAILY_PREFERENCES, ...(row ? JSON.parse(row.preferences) : {}) }, configured: row !== null };
+  }
   function updateNotificationSettings({ actor, input }) {
     requireActor(actor);
     const changes = validateDailyPreferences(input);
@@ -142,7 +149,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       db.exec("CREATE TABLE IF NOT EXISTS daily_notification_preferences (user_id TEXT PRIMARY KEY, preferences TEXT NOT NULL)");
       db.prepare("INSERT INTO daily_notification_preferences VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET preferences=excluded.preferences")
         .run(actor.id, JSON.stringify(value));
-      return { preferences: value };
+      return { preferences: value, configured: true };
     });
   }
   function updateProfile({ actor, input }) {
@@ -751,7 +758,9 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     captureAnalyticsStarts, voidInsufficientParticipationRooms, getNotificationSettings, updateNotificationSettings, isPushNotificationEnabled, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
     listRooms: ({ actor } = {}) => {
       const comments = winnerComments();
-      return visibleRows.all().map(row => summary(comments.project(fromRow(row)), actor, clock()));
+      const rooms = visibleRows.all().map(fromRow), names = namesFor(rooms);
+      return rooms.map(room => ({ ...summary(comments.project(room), actor, clock()),
+        members: room.members.map(({ id, name }) => ({ id, name: names.get(id) || name })) }));
     },
     getRoom, readRoomForDisplay, getRoomDate, replayCreate, createRoom, joinRoom, bid, closeRoom, listScoringRooms, listStatsHydrationRooms, updateScores,
     getProfile, updateProfile, getChat, postChat, reactToChat, canReadChat, listDueNotifications, markNotificationSent,

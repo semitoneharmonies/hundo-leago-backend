@@ -45,8 +45,91 @@ function fixture() {
     return { ok: true, json: async () => structuredClone(data) };
   } });
   return { feed, day, next, landing, lineup, rosters, calls, reports, states, box, boxes, landings,
-    advance: () => { now += 600_000; }, setNow: value => { now = value; } };
+    advance: () => { now += 600_000; }, setNow: value => { now = value; }, nowMs: () => now };
 }
+
+test("Daily whole-game collection proof is absent until success and reads are isolated by exact identity", async () => {
+  const f = fixture(), slate = await f.feed.getSlate(f.day.date), game = slate.games[0];
+  const before = f.calls.length;
+  assert.equal(f.feed.readCollectedGame(game), null);
+  assert.equal(f.calls.length, before);
+  const missing = f.reports.penalties.pop();
+  await assert.rejects(f.feed.getScores(slate), { code: "HUNDO_DAILY_FEED_UNAVAILABLE" });
+  assert.equal(f.feed.readCollectedGame(game), null);
+  f.reports.penalties.push(missing);
+  f.advance();
+  await f.feed.getScores(slate);
+  const calls = f.calls.length, proof = f.feed.readCollectedGame(game);
+  assert.equal(proof.checkedAtMs, f.nowMs());
+  for (const field of ["id", "season", "gameType", "startsAtMs", "homeTeamId", "awayTeamId", "homeTeam", "awayTeam"]) {
+    assert.equal(f.feed.readCollectedGame({ ...game, [field]: typeof game[field] === "number" ? game[field] + 1 : game[field] + "x" }), null);
+  }
+  proof.checkedAtMs = 0;
+  assert.equal(f.feed.readCollectedGame(game).checkedAtMs, f.nowMs());
+  assert.equal(f.calls.length, calls, "proof reads neither fetch nor refresh provider data");
+  assert.equal(fixture().feed.readCollectedGame(game), null, "a cold feed never invents collected evidence");
+});
+
+test("actual Daily collection turns room and lobby games green without the Leago cache or read-side writes", async t => {
+  const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
+  const { DatabaseSync } = require("node:sqlite");
+  const { createDailyService } = require("../../src/daily/createDailyService");
+  const f = fixture(), startsAt = Date.parse(f.landing.startTimeUTC);
+  f.setNow(startsAt - 60 * 60_000);
+  f.day.games[0] = { ...f.landing, gameState: "FUT" };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daily-collected-display-")), filename = path.join(dir, "daily.sqlite");
+  const daily = createDailyService({ filename, feed: f.feed, clock: f.nowMs });
+  let observer;
+  t.after(() => { daily.close(); observer?.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const actor = { id: "host", name: "Host" };
+  const room = (await daily.create({ actor, input: { name: "Collected", capacity: 2, slateDate: f.day.date } })).room;
+  const slate = await f.feed.getSlate(f.day.date), game = slate.games[0];
+  observer = new DatabaseSync(filename);
+  const snapshot = () => JSON.stringify(observer.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all()
+    .map(({ name }) => observer.prepare('SELECT * FROM "' + name.replaceAll('"', '""') + '"').all()));
+  const before = snapshot(), version = observer.prepare("PRAGMA data_version").get().data_version;
+  const readStates = async expected => {
+    const beforeRoom = f.calls.length;
+    assert.equal(daily.room({ actor, roomId: room.id }).room.games[0].statsCollected, expected);
+    assert.equal(f.calls.length, beforeRoom, "room GET makes no provider calls");
+    const beforeScores = f.calls.filter(url => !url.includes("/schedule/")).length;
+    const lobby = await daily.lobby({ actor });
+    assert.equal(lobby.slateOptions.find(option => option.date === f.day.date).games[0].statsCollected, expected);
+    assert.equal(f.calls.filter(url => !url.includes("/schedule/")).length, beforeScores, "lobby GET never fetches scores");
+    assert.equal(snapshot(), before);
+    assert.equal(observer.prepare("PRAGMA data_version").get().data_version, version);
+  };
+  await readStates(false);
+  f.setNow(startsAt + 3 * 60 * 60_000);
+  f.day.games[0].gameState = "FINAL";
+  f.states[0].gameStateId = 6;
+  assert.equal((await f.feed.getScores(slate)).final, false);
+  assert.equal(f.feed.readCollectedGame(game), null);
+  await readStates(false);
+  f.advance();
+  f.states[0].gameStateId = 7;
+  const missing = f.reports.penalties.pop();
+  await assert.rejects(f.feed.getScores(slate), { code: "HUNDO_DAILY_FEED_UNAVAILABLE" });
+  await readStates(false);
+  f.reports.penalties.push(missing);
+  f.advance();
+  assert.equal((await f.feed.getScores(slate)).final, true);
+  assert.ok(f.feed.readCollectedGame(game));
+  await readStates(true);
+  assert.equal(daily.room({ actor, roomId: room.id }).room.games[0].gameState, "FINAL");
+});
+
+test("cached schedule display reads neither fetch nor mutate the cached schedule", async () => {
+  const f = fixture();
+  assert.equal(f.feed.readSchedule(f.day.date), null);
+  assert.equal(f.calls.length, 0);
+  const schedule = await f.feed.getSchedule(f.day.date), calls = f.calls.length;
+  const read = f.feed.readSchedule(f.day.date);
+  assert.deepEqual(read.games, schedule.games);
+  read.games[0].gameState = "LIVE";
+  assert.deepEqual(f.feed.readSchedule(f.day.date).games, schedule.games);
+  assert.equal(f.calls.length, calls);
+});
 
 test("custom slates exclude early games before lineup requests and never add another day's game to scoring", async () => {
   const { feed, day, landing, calls, setNow } = fixture();

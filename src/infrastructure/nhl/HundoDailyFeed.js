@@ -11,6 +11,8 @@ const MINUTE = 60_000;
 const DAY = 86_400_000;
 const excluded = state => ["PPD", "CNCL", "CANC"].includes(state);
 const positions = { C: "C", L: "LW", R: "RW", D: "D" };
+const completedIdentityFields = ["id", "season", "gameType", "startsAtMs", "homeTeamId", "awayTeamId", "homeTeam", "awayTeam"];
+const completedIdentity = game => JSON.stringify(completedIdentityFields.map(key => game[key]));
 
 function unavailable() {
   return Object.assign(new Error("Daily is waiting for complete NHL data."), { code: "HUNDO_DAILY_FEED_UNAVAILABLE", status: 503 });
@@ -44,6 +46,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
   const cache = new Map();
   const pending = new Map();
   const recentSchedules = new Map();
+  const collectedGames = new Map();
   const queue = [];
   let active = 0;
 
@@ -249,7 +252,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
 
   async function completedStats(games) {
     const ids = games.map(game => game.id);
-    return cached("stats:" + games.map(game => game.id + "@" + game.startsAtMs).join(","), 5 * MINUTE, async () => {
+    return cached("stats:" + games.map(completedIdentity).join(","), 5 * MINUTE, async () => {
       const [summary, realtime, scoring, penalties, penaltyShots] = await Promise.all(
         ["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].map(resource => report("skater/" + resource, ids)));
       const shotGames = new Set(penaltyShots.filter(row => row.penaltyShotsGoals > 0).map(row => String(row.gameId)));
@@ -343,10 +346,27 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
       return [player.id, { scoringStats: statsStatus === "pending" ? null : collectedStats[player.id],
         statsStatus, gamesCollected, gamesExpected, collectedGameIds }];
     }));
+    // Publish whole-game evidence only after every required report, boxscore and
+    // score calculation succeeds. A failed later batch must publish no partial proof.
+    const checkedAtMs = nowMs();
+    for (const game of completed) {
+      const key = completedIdentity(game);
+      collectedGames.delete(key);
+      collectedGames.set(key, { ...Object.fromEntries(completedIdentityFields.map(field => [field, game[field]])), checkedAtMs });
+    }
+    while (collectedGames.size > 256) collectedGames.delete(collectedGames.keys().next().value);
     return { final, pointsByPlayerId, playerStatsById, voided: final && completed.length === 0 };
   }
   const orderPlayerPool = createDailyPoolRanker({ json, cached, getSchedule, statsBase: STATS, webBase: WEB });
-  return Object.freeze({ getSchedule, getSlate, getScores, orderPlayerPool });
+  function readSchedule(date) {
+    const recent = recentSchedules.get(date);
+    return recent ? { date, games: recent.games.map(game => ({ ...game })) } : null;
+  }
+  function readCollectedGame(game) {
+    const proof = game && collectedGames.get(completedIdentity(game));
+    return proof ? { ...proof } : null;
+  }
+  return Object.freeze({ getSchedule, readSchedule, readCollectedGame, getSlate, getScores, orderPlayerPool });
 }
 
 module.exports = { createHundoDailyFeed };

@@ -331,12 +331,14 @@ function assertPolicyError(callback, reasonCode) {
 }
 
 describe("M4-04 roster movement policy", () => {
-  test("keeps ordinary moves Active-mediated and permits one-way Prospect activation", () => {
+  test("allows direct normal category moves and one-way Prospect activation", () => {
     for (const [source, destination] of [
       ["Active", "Bench"],
       ["Bench", "Active"],
       ["Active", "Injured Reserve"],
       ["Injured Reserve", "Active"],
+      ["Bench", "Injured Reserve"],
+      ["Injured Reserve", "Bench"],
     ]) {
       assert.equal(
         Object.isFrozen(
@@ -366,9 +368,9 @@ describe("M4-04 roster movement policy", () => {
       );
     }
     for (const [source, destination] of [
-      ["Bench", "Injured Reserve"],
-      ["Injured Reserve", "Bench"],
       ["Active", "Active"],
+      ["Bench", "Bench"],
+      ["Injured Reserve", "Injured Reserve"],
     ]) {
       assertPolicyError(
         () =>
@@ -612,6 +614,61 @@ describe("M4-04 atomic roster movement repository", () => {
     );
     assert.equal(returned.ownership.roster_category, "Active");
     assert.equal(returned.ownership.version, 3);
+  });
+
+  test("moves Bench to IR and directly back while preserving ownership, contracts and pending trades", (t) => {
+    const runtime = createRuntime(t);
+    seedPendingContractTrade(runtime.context);
+    runtime.context.repositories.player_ownerships.insert(
+      ownership({ roster_category: "Bench" })
+    );
+    const readContracts = () => ({
+      contracts: runtime.database.prepare("SELECT * FROM contracts").all(),
+      years: runtime.database.prepare("SELECT * FROM contract_years").all(),
+      trades: runtime.database.prepare("SELECT * FROM trades").all(),
+    });
+    const before = readContracts();
+    const injured = runtime.repository.move(
+      moveInput({
+        expectedSourceCategory: "Bench",
+        destinationCategory: "Injured Reserve",
+      })
+    );
+    const returned = runtime.repository.move(
+      moveInput({
+        expectedVersion: 2,
+        expectedSourceCategory: "Injured Reserve",
+        destinationCategory: "Bench",
+        ownershipEventId: IDS.event2,
+        activityId: IDS.activity2,
+        occurredAtMs: NOW_MS + 2,
+      })
+    );
+
+    assert.equal(injured.ownership.roster_category, "Injured Reserve");
+    assert.equal(returned.ownership.id, IDS.ownership1);
+    assert.equal(returned.ownership.ownership_kind, "Rostered");
+    assert.equal(returned.ownership.roster_category, "Bench");
+    assert.equal(returned.ownership.version, 3);
+    assert.deepEqual(readContracts(), before);
+    assert.deepEqual(
+      runtime.database
+        .prepare("SELECT * FROM ownership_events ORDER BY occurred_at_ms")
+        .all()
+        .map((event) => [
+          JSON.parse(event.before_metadata_json).rosterCategory,
+          JSON.parse(event.after_metadata_json).rosterCategory,
+        ]),
+      [["Bench", "Injured Reserve"], ["Injured Reserve", "Bench"]]
+    );
+    assert.equal(
+      runtime.database.prepare("SELECT COUNT(*) AS count FROM league_activity").get().count,
+      2
+    );
+    assert.equal(
+      runtime.database.prepare("SELECT COUNT(*) AS count FROM outbox_events").get().count,
+      2
+    );
   });
 
   test("atomically converts a signed Prospect Right to Rostered without adding a return transition", (t) => {

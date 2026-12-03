@@ -3828,6 +3828,7 @@ function createTargetRuntime({
     filename: database.name && !database.memory ? require("node:path").resolve(database.name) + ".hundo-daily.sqlite3" : ":memory:",
     clock: () => securityFoundations.clock.nowMs(),
     feed: dailyFeed,
+    completedGameCache: repositories.completedGameCache,
     liveStatistics: services.league.liveStatistics,
     backgroundEnabled: dailyBackgroundEnabled && leagueWriteMode === "open",
     logger: securityFoundations.logger,

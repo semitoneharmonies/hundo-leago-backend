@@ -75,6 +75,7 @@ test("Daily live totals preserve signed roster prices, position bonuses, caps, w
   assert.equal(projected.members[1].hockeyPoints, 2.55);
   assert.equal(projected.members[0].points, 3.91, "the team bonus is added after summing live hockey points");
   assert.equal(projected.members[1].points, 3.14);
+  assert.deepEqual(projected.leaders, [{ id: host.id, name: host.name, points: 3.91 }]);
   assert.deepEqual(projected.members[0].roster.map(player => player.price), [5, 6]);
   assert.equal(projected.members[0].remainingCap, before.room.members[0].remainingCap);
   assert.deepEqual(projected.winners, []);
@@ -83,6 +84,22 @@ test("Daily live totals preserve signed roster prices, position bonuses, caps, w
   assert.equal(projected.members[0].live.officialPoints, 0);
   assert.deepEqual(context, before);
   assert.deepEqual(fixture.context(), before, "provisional display cannot persist scores");
+});
+
+test("live leaders use bonus-inclusive totals and retain genuine ties", t => {
+  const fixture = setup(t), context = fixture.context();
+  const values = { "1": stats({ shotsOnGoal: 20 }), "2": stats(), "3": stats({ shotsOnGoal: 20 }) };
+  const display = projector(snapshot([game(0, values)]));
+  const projected = display.project(context);
+  assert.deepEqual(projected.members.map(member => member.hockeyPoints), [4, 4]);
+  assert.deepEqual(projected.members.map(member => member.points), [4.89, 4.93]);
+  assert.deepEqual(projected.leaders, [{ id: guest.id, name: guest.name, points: 4.93 }]);
+  const classic = { ...context, room: { ...context.room, scoringVersion: "classic-v1", capBonusRatePercent: 0 } };
+  assert.deepEqual(display.project(classic).leaders, [
+    { id: host.id, name: host.name, points: 4 },
+    { id: guest.id, name: guest.name, points: 4 },
+  ]);
+  assert.deepEqual(context, fixture.context(), "leader display cannot persist live totals");
 });
 
 test("legacy live rooms retain raw hockey totals even while new-room bonuses are enabled", t => {
@@ -193,12 +210,14 @@ test("stale replacement snapshots stay labelled and corrections can reduce provi
   const firstView = projector(snapshot([game(0)], "stale")).project(fixture.context());
   assert.equal(firstView.live.status, "stale");
   assert.equal(firstView.members[0].hockeyPoints, 3.2);
+  assert.deepEqual(firstView.leaders, [{ id: host.id, name: host.name, points: 3.91 }]);
   const corrected = projector(snapshot([game(0, first)])).project(fixture.context());
   assert.equal(corrected.members[0].hockeyPoints, 0.3);
   assert.equal(corrected.members[0].points, 0.37);
   const unavailable = projector(snapshot([], "unavailable")).project(fixture.context());
   assert.equal(unavailable.members[0].points, 0);
   assert.equal(unavailable.live.status, "unavailable");
+  assert.deepEqual(unavailable.leaders, fixture.view().leaders);
 });
 
 test("live member and spectator reads do not fetch, write the Daily sidecar or bypass authentication", async t => {
@@ -236,8 +255,15 @@ test("live member and spectator reads do not fetch, write the Daily sidecar or b
   assert.equal(spectator.members[0].availableCap, null);
   assert.equal(spectator.members[0].reserved, null);
   assert.equal(cacheReads, 26);
+  const lobby = await daily.lobby({ actor: host });
+  assert.deepEqual(lobby.rooms[0].leaders, [{ id: rival.id, name: rival.name, points: 3.18 }]);
+  assert.deepEqual(lobby.rooms[0].members, [host, rival], "lobby exposes only compact manager identities");
+  assert.equal(cacheReads, 27);
+  assert.equal(scoreCalls, 0, "lobby reads the existing live cache without fetching scores");
   assert.deepEqual(observer.prepare("SELECT * FROM rooms").all(), before);
   assert.equal(observer.prepare("PRAGMA data_version").get().data_version, version);
   assert.throws(() => daily.room({ roomId: room.id }), { code: "DAILY_SIGN_IN_REQUIRED" });
-  assert.equal(cacheReads, 26, "authentication occurs before reading the live cache");
+  assert.equal(cacheReads, 27, "authentication occurs before reading the live cache");
+  await daily.lobby({});
+  assert.equal(cacheReads, 27, "anonymous lobby does not open authenticated room details");
 });

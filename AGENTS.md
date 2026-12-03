@@ -40,6 +40,8 @@ Do not edit the sibling frontend repository unless the user explicitly includes 
 
 ## Branch and Production Safety
 
+**Before every deployment, big or small, create and verify a fresh recoverable backup of all authoritative data in the target environment.** This includes staging and production, frontend-only and backend changes, cosmetic fixes, configuration deployments, redeployments, retries, and code rollbacks. Follow the [mandatory backup policy](E:/hundo-leago/docs/08-operations/BACKUP_AND_RESTORE.md#mandatory-backup-before-every-deployment--2026-12-02), including the main, Daily, and analytics stores where present. Record backup and isolated recovery verification evidence before any deploy-triggering push, publish, or environment change. Missing, incomplete, failed, or unverified backups block deployment; older or scheduled backups are not substitutes. This rule does not authorize deployment or live-data restoration, and written policy must not be reported as automatic provider enforcement.
+
 * Production uses the `main` branch.
 * Current backend development work uses the `stage2` branch.
 * Never make production changes merely because development changes appear safe locally.

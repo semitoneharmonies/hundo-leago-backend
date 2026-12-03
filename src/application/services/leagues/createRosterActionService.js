@@ -387,10 +387,7 @@ function createRosterActionService({
     const prospectActivation = player.roster_category === "Prospect";
     if (
       player.ownership_version !== expectedVersion ||
-      player.roster_category === submitted.destinationCategory ||
-      (!prospectActivation &&
-        player.roster_category !== "Active" &&
-        submitted.destinationCategory !== "Active")
+      player.roster_category === submitted.destinationCategory
     ) {
       throw new RosterActionConflictError("ROSTER_ACTION_STALE");
     }

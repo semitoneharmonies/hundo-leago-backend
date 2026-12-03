@@ -5,7 +5,7 @@ const SLATE_SELECTION_VERSION = "auction-close-v1";
 const FORMATS = Object.freeze({ standard: { minutes: 30, seconds: 120, interval: 15 }, rapid: { minutes: 10, seconds: 60, interval: 5 } });
 
 function validateAuctionFormat(value = "standard") {
-  if (typeof value !== "string" || !Object.hasOwn(FORMATS, value)) throw Object.assign(new Error("Choose a standard or rapid auction."), { status: 400, code: "DAILY_FORMAT_INVALID" });
+  if (typeof value !== "string" || !Object.hasOwn(FORMATS, value)) throw Object.assign(new Error("Choose a Classic or Rapid auction."), { status: 400, code: "DAILY_FORMAT_INVALID" });
   return value;
 }
 function auctionRules(room = {}) { return FORMATS[room.auctionFormat] || FORMATS.standard; }

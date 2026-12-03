@@ -216,6 +216,138 @@ function committedMovement(command) {
   });
 }
 
+describe("direct Bench and injured-reserve HTTP moves", () => {
+  for (const [sourceCategory, destinationCategory] of [
+    ["Bench", "Injured Reserve"],
+    ["Injured Reserve", "Bench"],
+  ]) {
+    test(`${sourceCategory} moves directly to ${destinationCategory} in one write`, async (t) => {
+      const commands = [];
+      const service = createService({
+        readWorkspace() {
+          const record = workspace();
+          record.players[0].roster_category = sourceCategory;
+          record.players[0].aav_cents = 400;
+          record.cap.capUsageCents = 0;
+          return record;
+        },
+        move(command) {
+          commands.push(command);
+          return committedMovement(command);
+        },
+        coordinateCommittedRoster: async () => ({ status: "not_applicable" }),
+      });
+      const baseUrl = await startApi(t, service);
+      const response = await post(moveUrl(baseUrl), {
+        confirmedIllegal: false,
+        destinationCategory,
+        expectedVersion: 3,
+      });
+      const body = await response.json();
+      assert.equal(response.status, 200);
+      assert.equal(commands.length, 1);
+      assert.equal(commands[0].expectedSourceCategory, sourceCategory);
+      assert.equal(commands[0].destinationCategory, destinationCategory);
+      assert.deepEqual(body.data.ownership, movedOwnership(destinationCategory));
+      assert.deepEqual(body.data.legality, legality(destinationCategory));
+    });
+
+    test(`${sourceCategory} to full ${destinationCategory} still requires illegal-roster confirmation`, async (t) => {
+      const commands = [];
+      const service = createService({
+        readWorkspace() {
+          const record = workspace();
+          record.players[0].roster_category = sourceCategory;
+          record.cap.capUsageCents = 0;
+          for (let index = 1; index <= 4; index += 1) {
+            record.players.push({
+              ...record.players[0],
+              ownership_id: `30000000-0000-4000-8000-00000000000${index}`,
+              player_id: `40000000-0000-4000-8000-00000000000${index}`,
+              roster_category: destinationCategory,
+              slot_number: index,
+            });
+          }
+          return record;
+        },
+        move(command) {
+          commands.push(command);
+          return committedMovement(command);
+        },
+        coordinateCommittedRoster: async () => ({ status: "not_applicable" }),
+      });
+      const baseUrl = await startApi(t, service);
+      const input = { confirmedIllegal: false, destinationCategory, expectedVersion: 3 };
+      const rejected = await post(moveUrl(baseUrl), input);
+      assert.equal(rejected.status, 409);
+      assert.equal((await rejected.json()).error.code, "ROSTER_ILLEGAL_CONFIRMATION_REQUIRED");
+      assert.equal(commands.length, 0);
+      const confirmed = await post(moveUrl(baseUrl), { ...input, confirmedIllegal: true });
+      const body = await confirmed.json();
+      assert.equal(confirmed.status, 200);
+      assert.equal(commands.length, 1);
+      assert.equal(commands[0].destinationSlotNumber, null);
+      assert.equal(body.data.legality.legal, false);
+      assert.equal(body.data.ownership.rosterCategory, destinationCategory);
+    });
+  }
+
+  for (const scenario of [
+    {
+      name: "healthy Bench player cannot enter IR",
+      sourceCategory: "Bench",
+      destinationCategory: "Injured Reserve",
+      player: { injury: { status: "healthy" } },
+      code: "PLAYER_NOT_IR_ELIGIBLE",
+    },
+    {
+      name: "IR player above four dollars cannot enter Bench even after salary retention",
+      sourceCategory: "Injured Reserve",
+      destinationCategory: "Bench",
+      player: { aav_cents: 401, retained_aav_cents: 200 },
+      code: "BENCH_AAV_LIMIT_EXCEEDED",
+    },
+    {
+      name: "stale Bench ownership cannot enter IR",
+      sourceCategory: "Bench",
+      destinationCategory: "Injured Reserve",
+      player: { ownership_version: 4 },
+      code: "ROSTER_ACTION_CONFLICT",
+    },
+  ]) {
+    test(scenario.name, async (t) => {
+      let writes = 0;
+      const service = createService({
+        readWorkspace() {
+          const record = workspace();
+          Object.assign(record.players[0], {
+            roster_category: scenario.sourceCategory,
+            ...scenario.player,
+          });
+          record.cap.capUsageCents = 0;
+          return record;
+        },
+        move(command) {
+          writes += 1;
+          return committedMovement(command);
+        },
+        coordinateCommittedRoster: async () => {
+          throw new Error("a rejected move must not invoke coordination");
+        },
+      });
+      const baseUrl = await startApi(t, service);
+      const response = await post(moveUrl(baseUrl), {
+        confirmedIllegal: true,
+        destinationCategory: scenario.destinationCategory,
+        expectedVersion: 3,
+      });
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).error.code, scenario.code);
+      assert.equal(writes, 0);
+    });
+  }
+});
+
 describe("roster-action late-lock HTTP boundary", () => {
   test("awaits ordinary and injured-reserve coordination and returns exact safe success envelopes", async (t) => {
     const mutations = [];

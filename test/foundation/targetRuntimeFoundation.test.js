@@ -1676,7 +1676,7 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send("history?limit=51", host, null, 400);
     assert.deepEqual(await send("notifications", host), { notifications: [], unreadCount: 0 });
     const dailyPreferences = { enabled: true, reminder: true, start: true, idle: true, end: true, win: true, roomCreated: true };
-    assert.deepEqual(await send("notification-settings", host), { preferences: { ...dailyPreferences, enabled: false } });
+    assert.deepEqual(await send("notification-settings", host), { preferences: { ...dailyPreferences, enabled: false }, configured: false });
     assert.deepEqual((await send("profile", host)).profile, { appearance: null });
     assert.equal(fs.existsSync(sidecar), false, "Profile GET cannot create the Daily sidecar");
     await send("profile", host, { appearance: null }, 403, { "X-CSRF-Token": "bad" });
@@ -1690,8 +1690,8 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
     await send("notification-settings", host, { preferences: dailyPreferences }, 403, { "X-CSRF-Token": "bad" });
     await send("notification-settings", host, { preferences: { enabled: true } }, 400);
     assert.deepEqual(await send("notification-settings", host, { preferences: { ...dailyPreferences, idle: false } }),
-      { preferences: { ...dailyPreferences, idle: false } });
-    assert.deepEqual(await send("notification-settings", guest), { preferences: { ...dailyPreferences, enabled: false } });
+      { preferences: { ...dailyPreferences, idle: false }, configured: true });
+    assert.deepEqual(await send("notification-settings", guest), { preferences: { ...dailyPreferences, enabled: false }, configured: false });
     await send("notification-settings", guest, { preferences: dailyPreferences });
     const path = "rooms/" + room.id;
     assert.deepEqual(room.availablePlayers.map(({ injury, seasonStatistics, ...p }) => p), [slate.players[1], slate.players[0]]);

@@ -3,6 +3,7 @@ const { createDailyStore } = require("./createDailyStore");
 const { vancouverDate } = require("./vancouverDate");
 const { createHundoDailyFeed } = require("../infrastructure/nhl/HundoDailyFeed");
 const { createDailyLiveDisplay } = require("./createDailyLiveDisplay");
+const { createDailyGameDisplay } = require("./createDailyGameDisplay");
 const { auctionStartOptions, parseAuctionStart, validateAuctionFormat, auctionRules, eligibleGames } = require("./dailySchedule");
 const { validateDailyAppearance } = require("./dailyProfile");
 const { requireActor } = require("./dailyRoom");
@@ -25,8 +26,10 @@ function dateAfter(date, offset) {
 }
 
 function createDailyService({ filename, clock = Date.now, feed = createHundoDailyFeed({ nowMs: clock }),
-  openStore = createDailyStore, push, subscriptions, notify, notificationInbox, publishChatChange = () => {}, backgroundEnabled = false, logger, liveStatistics = null, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map(), firstWinAnnouncementAt = () => null } = {}) {
+  openStore = createDailyStore, push, subscriptions, notify, notificationInbox, publishChatChange = () => {}, backgroundEnabled = false, logger, liveStatistics = null, completedGameCache = null, recordAggregateMetrics = null, roomCreatedRecipients = () => [], usernames = () => new Map(), firstWinAnnouncementAt = () => null } = {}) {
   const liveDisplay = liveStatistics ? createDailyLiveDisplay({ liveStatistics }) : null;
+  const gameDisplay = createDailyGameDisplay({ completedGameCache, readCollectedGame: feed.readCollectedGame, clock });
+  const displaySchedules = new Map();
   let store, timer, maintenance, notificationDelivery, pushDelivery, stopped = false;
   let nextScoring = 0;
   let nextSlateRefresh = 0;
@@ -62,14 +65,15 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
       if (schedule.date !== date || !Number.isSafeInteger(schedule.firstGameAt)) {
         return { ...option, status: "unavailable" };
       }
+      displaySchedules.set(date, schedule);
+      while (displaySchedules.size > 16) displaySchedules.delete(displaySchedules.keys().next().value);
       const timedGames = schedule.games?.some(game => Number.isSafeInteger(game.startsAtMs));
       const source = timedGames ? schedule : schedule.firstGameAt;
       const choices = auctionStartOptions(date, source, clock());
       const rapidChoices = auctionStartOptions(date, source, clock(), "rapid");
       const firstGameAt = timedGames ? eligibleGames(schedule, clock() + 1, clock())[0]?.startsAtMs ?? schedule.firstGameAt : schedule.firstGameAt;
       return { ...option, status: choices.length || rapidChoices.length ? "open" : "locked", auctionStartOptions: choices,
-        rapidAuctionStartOptions: rapidChoices, games: (schedule.games || []).map(({ id, awayTeam, homeTeam, startsAtMs, gameState }) =>
-          ({ id, awayTeam, homeTeam, startsAtMs, gameState })),
+        rapidAuctionStartOptions: rapidChoices, games: gameDisplay.project(schedule.games),
         firstGameAt, auctionStartsAt: firstGameAt - 30 * MINUTE };
     } catch {
       return { ...option, status: "unavailable" };
@@ -80,8 +84,20 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
       dayOption(dateAfter(today, offset), offset === 0 ? "today" : offset === 1 ? "tomorrow" : "future")));
   }
   async function lobby({ actor, query }) {
-    const rooms = existing()?.listRooms({ actor }) || [];
+    const current = existing();
+    const rooms = (current?.listRooms({ actor }) || []).map(room => {
+      if (!liveDisplay || !actor?.id || room.phase !== "locked") return room;
+      const projected = liveDisplay.project(current.readRoomForDisplay({ actor, roomId: room.id }));
+      return { ...room, leaders: projected.leaders };
+    });
     let slateOptions = await roomDates(vancouverDate(clock()));
+    const creationDates = new Set(slateOptions.map(option => option.date));
+    const missingRoomDates = [...new Set(rooms.filter(room => ["waiting", "auction", "locked"].includes(room.phase) &&
+      !creationDates.has(room.date)).map(room => room.date))].sort();
+    const roomSchedules = await Promise.all(missingRoomDates.map(async date => {
+      const option = await dayOption(date, "past");
+      return { date, games: option.games };
+    }));
     if (query?.compactStarts === "1") {
       const range = (choices, stepMinutes) => choices.length ? { first: choices[0], last: choices.at(-1), stepMinutes } : null;
       slateOptions = slateOptions.map(({ auctionStartOptions, rapidAuctionStartOptions, ...option }) => ({ ...option,
@@ -93,7 +109,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     const practiceSlate = { date: today.date, firstGameAt: today.firstGameAt,
       status: today.firstGameAt === null ? today.status : "available" };
     const creationDefaults = actor?.id ? existing()?.creationDefaults({ actor }) ?? { date: vancouverDate(clock()), ordinal: 1 } : null;
-    return { rooms, slate, slateOptions, practiceSlate, creationDefaults, slateUnavailable: !slate && slateOptions.some(option => option.status === "unavailable") };
+    return { rooms, slate, slateOptions, roomSchedules, practiceSlate, creationDefaults, slateUnavailable: !slate && slateOptions.some(option => option.status === "unavailable") };
   }
   async function selectRoomDate(requested, legacyStart, format) {
     const today = vancouverDate(clock());
@@ -295,7 +311,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     },
     notifications: input => notificationInbox?.list(input) || { notifications: [], unreadCount: 0 },
     readNotifications: input => notificationInbox?.read(input) || { changedCount: 0 },
-    notificationSettings: ({ actor }) => { requireActor(actor); return existing()?.getNotificationSettings({ actor }) || { preferences: { ...DEFAULT_DAILY_PREFERENCES } }; },
+    notificationSettings: ({ actor }) => { requireActor(actor); return existing()?.getNotificationSettings({ actor }) || { preferences: { ...DEFAULT_DAILY_PREFERENCES }, configured: false }; },
     updateNotificationSettings: input => { requireActor(input.actor); validateDailyPreferences(input.input); return writable().updateNotificationSettings(input); },
     lobby, create, bid, runMaintenance, orderPlayerPool: feed.orderPlayerPool,
     chat: input => required().getChat(input),
@@ -313,7 +329,11 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     start() { if (backgroundEnabled && filename !== ":memory:" && existsSync(filename)) startTimer(); },
     room: ({ actor, roomId }) => {
       const current = required();
-      return { room: liveDisplay ? liveDisplay.project(current.readRoomForDisplay({ roomId, actor })) : current.getRoom({ roomId, actor }) };
+      const context = current.readRoomForDisplay({ roomId, actor });
+      const room = liveDisplay ? liveDisplay.project(context) : context.room;
+      const included = new Set((room.games || []).map(game => String(game.id)));
+      const schedule = feed.readSchedule?.(room.date) ?? displaySchedules.get(room.date);
+      return { room: { ...room, games: gameDisplay.project((context.slate.games || []).filter(game => included.has(String(game.id))), schedule?.games) } };
     },
     join: ({ actor, roomId }) => ({ room: required().joinRoom({ roomId, actor }) }),
     closeRoom: ({ actor, roomId }) => ({ room: required().closeRoom({ roomId, actor }) }),

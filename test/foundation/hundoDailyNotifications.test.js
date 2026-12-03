@@ -44,6 +44,7 @@ test("Daily preferences and delivery receipts persist independently, GET does no
   const room = store.createRoom({ actor: host, name: "Room", capacity: 2, slate, scheduledStartsAt: start });
   const db = new DatabaseSync(filename, { readOnly: true });
   assert.deepEqual(store.getNotificationSettings({ actor: host }).preferences, DEFAULT_DAILY_PREFERENCES);
+  assert.equal(store.getNotificationSettings({ actor: host }).configured, false);
   assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='daily_notification_preferences'").get().n, 0); db.close();
   assert.throws(() => store.updateNotificationSettings({ actor: host, input: { preferences: { enabled: true } } }), { code: "DAILY_NOTIFICATION_PREFERENCES" });
   now = start - 10 * minute;
@@ -64,6 +65,8 @@ test("Daily preferences and delivery receipts persist independently, GET does no
   assert.equal(store.listDueNotifications().length, 2, "muting Daily only affects push");
   store.close(); store = createDailyStore({ filename, clock: () => now, existingOnly: true });
   assert.equal(store.getNotificationSettings({ actor: host }).preferences.enabled, false);
+  assert.equal(store.getNotificationSettings({ actor: host }).configured, true);
+  assert.equal(store.getNotificationSettings({ actor: guest }).configured, false);
   assert.equal(store.getNotificationSettings({ actor: guest }).preferences.enabled, false);
 });
 

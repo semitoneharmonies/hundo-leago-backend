@@ -89,7 +89,10 @@ function createDailyLiveDisplay({ liveStatistics } = {}) {
       live.gameIds = [...usedGames].sort();
       live.provisionalGameCount = usedGames.size;
       if (missingOfficialCoverage) live.pendingReasons = ["official_game_coverage_pending"];
-      return { ...room, members, live };
+      const highest = Math.max(...members.map(member => member.points));
+      const leaders = members.filter(member => member.points === highest)
+        .map(({ id, name, points }) => ({ id, name, points }));
+      return { ...room, members, leaders, live };
     } catch {
       return { ...room, live: { status: "unavailable", updatedAtMs: null, lastAttemptAtMs: null,
         provisional: true, provisionalGameCount: 0, gameIds: [] } };

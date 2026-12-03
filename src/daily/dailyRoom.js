@@ -253,8 +253,9 @@ function roomView(room, slate, actor, now) {
   return {
     ...detail,
     games: (slate.games ?? []).filter(game => game.awayTeam && game.homeTeam && (!slate.selectionVersion || !game.excluded))
-      .map(({ id, awayTeam, homeTeam, startsAtMs }) => ({ id, awayTeam, homeTeam,
-        startsAtMs: Number.isSafeInteger(startsAtMs) && startsAtMs >= 0 ? startsAtMs : null })),
+      .map(({ id, awayTeam, homeTeam, startsAtMs, gameState }) => ({ id, awayTeam, homeTeam,
+        startsAtMs: Number.isSafeInteger(startsAtMs) && startsAtMs >= 0 ? startsAtMs : null,
+        gameState: ["FUT", "PRE", "LIVE", "CRIT", "FINAL", "OFF"].includes(gameState) ? gameState : null, statsCollected: false })),
     members: room.members.map(({ id, name }) => {
       const { roster, spent, reserved, pointsHundredths } = teams.get(id);
       const mine = id === actor?.id;

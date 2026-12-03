@@ -131,9 +131,9 @@ test("colors cycle all twelve; names are atomic, per creator/day, retry-safe and
   assert.deepEqual(views.slice(0, 12).map(room => room.outlineColour), ROOM_COLOURS);
   assert.deepEqual(views.slice(12, 24).map(room => room.outlineColour), ROOM_COLOURS);
   assert.equal(views[24].outlineColour, ROOM_COLOURS[0]);
-  assert.equal(views[1].name, "Graemo's 2nd Room ⏱");
-  assert.equal(views[10].name, "Graemo's 11th Room ⏱");
-  assert.equal(views[21].name, "Graemo's 22nd Room ⏱");
+  assert.equal(views[1].name, "Graemo's 2nd Room ☕");
+  assert.equal(views[10].name, "Graemo's 11th Room ☕");
+  assert.equal(views[21].name, "Graemo's 22nd Room ☕");
   assert.equal(f.store.createRoom({ ...f.input, name: "Stale suggestion", nameIsDefault: true, requestId: "r-1" }).id, views[1].id);
   assert.equal(f.store.creationDefaults({ actor: host }).ordinal, 26);
   assert.equal(f.store.creationDefaults({ actor: guest }).ordinal, 1);

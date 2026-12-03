@@ -14,7 +14,7 @@ function ordinal(value) {
   return String(value) + (final >= 11 && final <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" }[value % 10] || "th"));
 }
 function defaultRoomName(username, number, format) {
-  const suffix = "'s " + (number > 1 ? ordinal(number) + " " : "") + "Room " + (format === "rapid" ? "⚡" : "⏱");
+  const suffix = "'s " + (number > 1 ? ordinal(number) + " " : "") + "Room " + (format === "rapid" ? "⚡" : "☕");
   return username.slice(0, Math.max(1, 60 - suffix.length)) + suffix;
 }
 module.exports = { ROOM_COLOURS, roomColour, defaultRoomName };
