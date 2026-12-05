@@ -294,6 +294,9 @@ const {
 } = require("../application/services/players/createLeaguePlayerReadService");
 const { createPlayerCardService } = require('../application/services/players/createPlayerCardService');
 const { createSqlitePlayerCardRepository } = require('../infrastructure/persistence/sqlite/SqlitePlayerCardRepository');
+const { createPlayerInsightsService } = require('../application/services/players/createPlayerInsightsService');
+const { createSqlitePlayerGameLogRepository } = require('../infrastructure/persistence/sqlite/SqlitePlayerGameLogRepository');
+const { createPlayerInsightsRouter, playerInsightsEndpoints } = require('../transport/http/createPlayerInsightsRouter');
 const {
   createLiveStatisticsService,
 } = require("../application/services/statistics/createLiveStatisticsService");
@@ -864,6 +867,7 @@ const TARGET_ENDPOINTS = Object.freeze([
   ["GET", ANALYTICS_HEALTH_PATH, "analyticsHealth"],
   ...aggregateAnalyticsEndpoints.map(([method, path]) => [method, path, "aggregateAnalytics"]),
   ...dailyEndpoints.map(([method, path]) => [method, path, "hundoDaily"]),
+  ...playerInsightsEndpoints.map(([method, path]) => [method, path, "playerInsights"]),
   ["GET", "/api/v1/leagues/:leagueId/tip-jar/leaderboard", "tipJar"],
   ["GET", "/api/v1/leagues/:leagueId/mr-boni/leaderboard", "mrBoni"],
   ["GET", "/api/v1/games/tip-jar/leaderboard", "tipJar"],
@@ -2049,6 +2053,7 @@ function createTargetRepositories({
     outbox: createSqliteOutboxEventRepository({ database }),
     leaguePlayers: createSqliteLeaguePlayerReadRepository({ database }),
     playerCards: createSqlitePlayerCardRepository({ database }),
+    playerGameLogs: createSqlitePlayerGameLogRepository({ database, season: currentNhlStatisticsSeason, enabled: expandedScoringEnabled }),
     leaguePlayerOwnership: createSqliteLeaguePlayerOwnershipRepository({
       database,
       candidateCardSummerSynchronizer,
@@ -2359,6 +2364,7 @@ function createTargetServices({
     ? createNhlCompletedGameAdapter({
         expandedScoringEnabled,
         completedGameCache: nhlStatisticsEfficiencyEnabled ? repositories.completedGameCache : null,
+        advancedStatisticsEnabled: nhlStatisticsEfficiencyEnabled,
         fetchImpl: nhlFetchImplementation,
         nowMs: () => clock.nowMs(),
         readCatalogPlayers: () => repositories.statistics.readNhlCatalogPlayers(),
@@ -3430,6 +3436,11 @@ function createTargetServices({
     calendarWorkspace: createCalendarWorkspaceService({repositories,services:league,leagueAuthorization,clock}),
     league,
     leaguePlayers,
+    playerInsights: createPlayerInsightsService({ activeUserAuthorization: leagueAuthorization,
+      playerReadService: players, leaguePlayerReadService: leaguePlayers, playerRepository: repositories.players,
+      gameLogRepository: repositories.playerGameLogs, season: currentSeason.nhlSeasonKey,
+      appearanceAdapter: createNhlPlayerAppearanceAdapter({ fetchImpl: nhlFetchImplementation, nowMs: () => clock.nowMs() }),
+    }),
     playerCards: createPlayerCardService({
       leaguePlayerReadService: leaguePlayers, repository: repositories.playerCards, tradeRepository: repositories.tradeProposals,
       appearanceAdapter: createNhlPlayerAppearanceAdapter({ fetchImpl: nhlFetchImplementation, nowMs: () => clock.nowMs() }),
@@ -3485,6 +3496,7 @@ function createTargetRouters({
     networkSourceResolver,
   };
   const routers = Object.freeze({
+    playerInsights: createPlayerInsightsRouter({ requestSecurity: dailySecurity, service: services.playerInsights }),
     analyticsHealth: createAnalyticsHealthRouter({
       reader: analyticsHealth, requestSecurity: dailySecurity, platformAuthorization: services.authorizations.platform,
       clock: () => securityFoundations.clock.nowMs(),

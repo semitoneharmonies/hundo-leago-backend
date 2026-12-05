@@ -5,6 +5,7 @@ const { normalizeExpandedReports } = require("./normalizeExpandedReports");
 const { canReuseCompletedGame, completedGameEntry, matchesCompletedGame } = require("../../domain/statistics/completedGameCachePolicy");
 const { normalizeNhlGameCollection } = require("../../domain/statistics/nhlGameCollectionPolicy");
 const { readNhlSeasonSchedule } = require("./NhlSeasonSchedule");
+const { collectAdvancedGameStatistics } = require("./collectAdvancedGameStatistics");
 
 const PROVIDER_NAME = "nhl-completed-games";
 const PLAYER_IDENTITY_PROVIDER = "nhl";
@@ -39,7 +40,7 @@ function easternStart(value) {
   fail("An NHL game start is ambiguous.");
 }
 
-function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, readCatalogPlayers, completedGameCache = null, expandedScoringEnabled = false, timeoutMs = 20_000, retryDelay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, readCatalogPlayers, completedGameCache = null, expandedScoringEnabled = false, advancedStatisticsEnabled = false, timeoutMs = 20_000, retryDelay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   if (typeof fetchImpl !== "function" || typeof nowMs !== "function" || typeof readCatalogPlayers !== "function" || typeof retryDelay !== "function") throw new TypeError("NHL completed-game statistics require fetch, clock and catalog readers.");
   integer(timeoutMs, "request timeout", 1);
   if (completedGameCache !== null && (typeof completedGameCache.read !== "function" || typeof completedGameCache.save !== "function")) throw new TypeError("A completed-game cache requires read and save methods.");
@@ -341,6 +342,21 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
         scoringStats: expandedGames.get(`${row.nhlGameId}:${row.playerId}`) || emptyScoringStats() })),
     } : undefined;
     const sourceVersion = `nhl-completed-v1:${createHash("sha256").update(JSON.stringify({ season, completed: completed.map(({ id }) => id), totals: [...totals.values()], coverage, playerGameRows, nhlGameCollection, ...(expanded ? { expandedScoring } : {}) })).digest("hex")}`;
+    if (completedGameCache && expanded && advancedStatisticsEnabled) {
+      const entries = new Map(completed.map(game => [game.id, cachedGames.get(game.id)]));
+      for (const entry of cacheUpdates) {
+        const previous = entries.get(entry.gameId);
+        entries.set(entry.gameId, previous?.identity === entry.identity ? { ...previous, ...entry } : entry);
+      }
+      // Core evidence is already complete. Optional reports have independent
+      // freshness and must not extend the core cache's correction deadline.
+      try {
+        const supplemental = await collectAdvancedGameStatistics({ entries, fetchImpl, checkedAtMs: startedAtMs });
+        const merged = new Map(cacheUpdates.map(entry => [entry.gameId, entry]));
+        for (const entry of supplemental) merged.set(JSON.parse(entry.identity)[0], { ...entry, gameId: JSON.parse(entry.identity)[0] });
+        cacheUpdates.splice(0, cacheUpdates.length, ...merged.values());
+      } catch { /* Optional collection never rejects an otherwise valid FP capture. */ }
+    }
     if (completedGameCache && cacheUpdates.length) completedGameCache.save(cacheUpdates);
     gameStateSnapshot = { season, observedAtMs: startedAtMs, sourceVersion, games: new Map([...boxscores].map(([id, box]) => [id, { nhlGameId: id, nhlGameScheduledStartsAtMs: box.game.startsAtMs, observedGameState: box.state }])) };
     return { provider: PROVIDER_NAME, sourceVersion, capturedAtMs, totalsSourceUpdatedAtMs: startedAtMs, totalsRows: [...totals.values()], playerGameRows, playerGameCoverage: { schemaVersion: 1, throughAtMs: capturedAtMs, players: coverage }, nhlGameCollection, ...(expanded ? { expandedScoring } : {}) };

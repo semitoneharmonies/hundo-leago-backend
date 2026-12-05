@@ -1842,12 +1842,12 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
 });
 
 describe("M3-19 exact target endpoint dispatch", () => {
-  test("declares 254 unique method/path contracts across the exact router set", () => {
-    assert.equal(TARGET_ENDPOINTS.length, 254);
+  test("declares 257 unique method/path contracts across the exact router set", () => {
+    assert.equal(TARGET_ENDPOINTS.length, 257);
     assert.equal(
       new Set(TARGET_ENDPOINTS.map(({ method, path }) => `${method} ${path}`))
         .size,
-      254
+      257
     );
     assert.deepEqual(TARGET_ROUTER_KEYS, [
       "accountProfile",
@@ -1889,6 +1889,7 @@ describe("M3-19 exact target endpoint dispatch", () => {
       "player",
       "playerCatalogue",
       "playerInjury",
+      "playerInsights",
       "publicRoster",
       "push",
       "quote",
@@ -3158,7 +3159,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     assert.equal(job.created_at_ms, NOW_MS);
     assert.equal(job.updated_at_ms, NOW_MS);
     assert.equal(job.version, 1);
-    assert.equal(TARGET_ENDPOINTS.length, 254);
+    assert.equal(TARGET_ENDPOINTS.length, 257);
   });
 
   for (const dailyStaging of [false, true]) test(`runs FAD readiness through the composed target runtime and opens every Candidate Card atomically (daily staging: ${dailyStaging})`, async (t) => {
@@ -9067,6 +9068,51 @@ test("aggregate analytics runtime preserves main and Daily data and read-only au
   } finally { runtime.close(); }
 });
 
+
+test('player insights use real read-only sessions, authorize leagues and keep Daily cards isolated', async t => {
+  let now = NOW_MS;
+  const database = createDatabase(t);
+  const securityFoundations = createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} });
+  const passwordHash = await createScryptPasswordHasher({ secureRandom: securityFoundations.secureRandom }).hash('correct horse battery staple');
+  database.transaction(() => seedFixture(database, passwordHash, { includeIdentityMetadata: false })).immediate();
+  const playerId = fixtureId('player:activeForward3'), leagueId = fixtureId('league:leagueA'), hiddenLeagueId = fixtureId('league:leagueB');
+  database.prepare("INSERT INTO player_external_ids(id,player_id,provider,external_value,created_at_ms) VALUES (?,?,'nhl','8470001',?)")
+    .run(uuid(941100), playerId, now);
+  database.prepare(`INSERT INTO player_source_state(id,player_id,provider,source_position,normalized_position,
+    nhl_team_abbreviation,active,source_version,source_payload_json,effective_at_ms,ended_at_ms,created_at_ms)
+    VALUES (?,?,'nhl','C','F','VAN',1,'test','{}',?,NULL,?)`).run(uuid(941101), playerId, now, now);
+  let appearanceCalls = 0;
+  const runtime = createTargetRuntime(runtimeOptions(database, { securityFoundations,
+    nhlFetchImplementation: async () => { appearanceCalls++; return { ok: false }; } }));
+  try {
+    const base = await startRuntimeApp(t, runtime);
+    const session = runtime.services.sessionService.issueForUser({ userId: fixtureId('account:leagueACommissioner') });
+    const headers = browserHeaders({ Cookie: runtime.transport.sessionCookie.name + '=' + session.rawSessionToken });
+    const paths = [`/api/v1/leagues/${leagueId}/players/${playerId}/game-log`, '/api/v1/daily/players/8470001/game-log',
+      '/api/v1/daily/players/8470001/card'];
+    const before = database.serialize(), filesBefore = fs.readdirSync(path.dirname(database.name)).sort();
+    now += 6 * 60_000;
+    for (const route of paths) {
+      const response = await fetch(base + route, { headers });
+      assert.equal(response.status, 200, route); assert.equal(response.headers.get('set-cookie'), null);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      const data = (await response.json()).data;
+      if (route.endsWith('/game-log')) { assert.equal(data.coverage.status, 'unavailable'); assert.deepEqual(data.games, []); }
+      else {
+        assert.equal(data.context, 'daily'); assert.equal(data.playerId, '8470001');
+        for (const key of ['leagueId', 'league', 'ownership', 'contract', 'history']) assert.equal(Object.hasOwn(data, key), false);
+      }
+      assert.equal((await fetch(base + route, { headers: browserHeaders() })).status, 401);
+    }
+    assert.equal(appearanceCalls, 1, 'Only card decoration may request the optional public appearance feed');
+    assert.equal((await fetch(base + paths[0].replace(leagueId, hiddenLeagueId), { headers })).status, 404);
+    assert.deepEqual(database.serialize(), before, 'All reads preserve session activity and every main-store row');
+    assert.deepEqual(fs.readdirSync(path.dirname(database.name)).sort(), filesBefore, 'No Daily or analytics store is initialized');
+    now = session.session.absoluteExpiresAtMs + 1;
+    for (const route of paths) assert.equal((await fetch(base + route, { headers })).status, 401);
+    assert.deepEqual(database.serialize(), before, 'Expired read sessions never persist expiry');
+  } finally { runtime.close(); }
+});
 
 test("account directory runtime includes all accounts without session activity, analytics writes or assignment-list changes", async t => {
   let now=NOW_MS;
