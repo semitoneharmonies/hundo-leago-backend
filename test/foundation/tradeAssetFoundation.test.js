@@ -7,6 +7,8 @@ const {
   TRADE_ASSET_TYPES,
   TradeAssetPolicyError,
   assertNewTradeProposalAssetTypes,
+  assertActiveTradeAssetTypes,
+  publicTradeAssetSnapshot,
   boundedIdempotencyKey,
   createTradeAssetCommands,
   validateTradeAssetInput,
@@ -99,6 +101,7 @@ describe("M5-06 typed trade-asset policy", () => {
       "draft_pick",
       "retention_obligation",
       "buyout_obligation",
+      "dead_cap",
       "future_consideration",
       "future_consideration_instruction",
       "requested_retention",
@@ -121,10 +124,49 @@ describe("M5-06 typed trade-asset policy", () => {
     );
     assert.equal(
       assertNewTradeProposalAssetTypes(
-        assets.filter((asset) => asset.inputType !== "retention_obligation")
+        assets.filter((asset) => ["contract", "prospect_right", "draft_pick", "requested_retention"].includes(asset.inputType))
       ),
       true
     );
+  });
+
+  test("pooled dead cap requires quarter-dollar amounts, a whole term and an explicit season", () => {
+    const input = { type: "dead_cap", annualAmountCents: 200, termYears: 2, baseSeasonId: IDS.season };
+    const asset = validateTradeAssetInput(input);
+    assert.equal(asset.deadCapAnnualAmountCents, 200);
+    assert.equal(asset.deadCapTermYears, 2);
+    assert.equal(asset.deadCapBaseSeasonId, IDS.season);
+    assert.equal(assertNewTradeProposalAssetTypes([asset]), true);
+    for (const invalid of [{ annualAmountCents: 0 }, { annualAmountCents: 13 }, { annualAmountCents: 25.5 },
+      { annualAmountCents: Number.MAX_SAFE_INTEGER + 1 }, { termYears: 0 }, { termYears: 1.5 }]) {
+      assertReason(() => validateTradeAssetInput({ ...input, ...invalid }), TRADE_ASSET_CODES.deadCapInvalid);
+    }
+    assertReason(() => validateTradeAssetInput({ ...input, baseSeasonId: null }), TRADE_ASSET_CODES.stableIdInvalid);
+    assertReason(() => validateTradeAssetInput({ ...input, buyoutObligationId: IDS.buyout }), TRADE_ASSET_CODES.inputInvalid);
+    const proposal = validateTradeProposalCreationInput({ proposingTeamId: IDS.proposingTeam, receivingTeamId: IDS.receivingTeam,
+      proposingAssets: [input, input], receivingAssets: [{ type: "draft_pick", draftPickId: IDS.draftPick }] });
+    assert.equal(proposal.proposingAssets.length, 2, "fungible amounts are checked together by the pool, not treated as duplicate player assets");
+  });
+
+  test("active Future Considerations and whole-buyout assets fail clearly while historical parsing remains available", () => {
+    for (const input of [{ type: "future_consideration", futureConsiderationId: IDS.futureConsideration },
+      { type: "future_consideration_instruction", description: "Historic agreement" }]) {
+      const asset = validateTradeAssetInput(input);
+      assertReason(() => assertNewTradeProposalAssetTypes([asset]), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+      assertReason(() => assertActiveTradeAssetTypes([{ asset_type: asset.assetType }]), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+    }
+    const historical = validateTradeAssetInput({ type: "buyout_obligation", buyoutObligationId: IDS.buyout });
+    assertReason(() => assertNewTradeProposalAssetTypes([historical]), TRADE_ASSET_CODES.legacyBuyoutDisabled);
+    assertReason(() => assertActiveTradeAssetTypes([historical]), TRADE_ASSET_CODES.legacyBuyoutDisabled);
+  });
+
+  test("public dead-cap snapshots expose the anonymous schedule and exclude all private allocation provenance", () => {
+    const snapshot = { schemaVersion: 1, type: "dead_cap", baseSeasonId: IDS.season, annualAmountCents: 25, termYears: 1,
+      years: [{ seasonId: IDS.season, seasonLabel: "2026–27", seasonOrder: 1, amountCents: 25, privateSource: "hidden" }],
+      allocations: [{ buyoutYearId: IDS.buyout, amountCents: 25 }], player: { id: IDS.player } };
+    const publicValue = publicTradeAssetSnapshot(snapshot);
+    assert.deepEqual(Object.keys(publicValue), ["schemaVersion", "type", "baseSeasonId", "annualAmountCents", "termYears", "years"]);
+    assert.deepEqual(Object.keys(publicValue.years[0]), ["seasonId", "seasonLabel", "seasonOrder", "amountCents"]);
   });
 
   test("requires exact shapes, stable IDs, safe descriptions, and bounded counts", () => {

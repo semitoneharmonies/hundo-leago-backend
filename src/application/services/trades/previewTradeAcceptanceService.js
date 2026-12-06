@@ -1,3 +1,4 @@
+const { publicTradeAssetSnapshot } = require("../../../domain/trades/tradeAssetPolicy");
 const {
   TRADE_LIFECYCLE_CODES,
   TradeLifecyclePolicyError,
@@ -32,8 +33,8 @@ function projectAsset(asset) {
     sequence: asset.sequence,
     plannedRosterSlotNumber: asset.plannedRosterSlotNumber,
     plannedRosterCategory: asset.plannedRosterCategory,
-    proposalSnapshot: asset.proposalSnapshot,
-    currentSnapshot: asset.currentSnapshot,
+    proposalSnapshot: publicTradeAssetSnapshot(asset.proposalSnapshot),
+    currentSnapshot: publicTradeAssetSnapshot(asset.currentSnapshot),
   });
 }
 

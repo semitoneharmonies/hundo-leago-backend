@@ -25,9 +25,9 @@ function createSqliteCapOutlookReader({ database }) {
     SELECT obligation.id AS obligation_id, obligation.contract_id, obligation.player_id,
       player.full_name AS player_name, year.season_id, year.status, year.penalty_cents AS amount_cents
     FROM buyout_obligations AS obligation
-    JOIN buyout_years AS year ON year.league_id = obligation.league_id AND year.buyout_obligation_id = obligation.id
+    JOIN effective_buyout_year_balances AS year ON year.league_id = obligation.league_id AND year.buyout_obligation_id = obligation.id
     JOIN players AS player ON player.id = obligation.player_id
-    WHERE obligation.league_id = @leagueId AND obligation.responsible_team_id = @teamId
+    WHERE obligation.league_id = @leagueId AND year.responsible_team_id = @teamId
       AND obligation.status = 'active' AND year.status IN ('current', 'future')
     ORDER BY player.full_name, obligation.id, year.season_id
   `);

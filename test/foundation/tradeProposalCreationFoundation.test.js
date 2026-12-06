@@ -5,6 +5,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { describe, test } = require("node:test");
 
+test("pooled dead-cap trade services", async (t) => {
+  await require("../helpers/deadCapTradeFlow").runDeadCapTradeFlow(t, {
+    createRuntime, IDS, authenticated, create, preview, accept, recoveryPreview, reverseTrade, uuid,
+  });
+});
+
 test("trade fog-of-war HTTP privacy", async (t) => {
   await require("../helpers/tradeVisibilityFlow").runTradeVisibilityFlow(t, {
     createRuntime, IDS, NOW_MS, authenticated, ordinaryCreationInput, creationInput,
@@ -611,15 +617,7 @@ function creationInput(overrides = {}) {
       { type: "draft_pick", draftPickId: IDS.draftPick },
     ],
     receivingAssets: [
-      { type: "buyout_obligation", buyoutObligationId: IDS.buyout },
-      {
-        type: "future_consideration",
-        futureConsiderationId: IDS.futureConsideration,
-      },
-      {
-        type: "future_consideration_instruction",
-        description: "Conditional 2028 fourth-round pick",
-      },
+      { type: "dead_cap", annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason },
     ],
     ...overrides,
   };
@@ -707,9 +705,10 @@ function convertCreatedBuyoutToHistoricalRetention(
     UPDATE trade_assets
     SET asset_type = 'retention_obligation',
       retention_obligation_id = ?, buyout_obligation_id = NULL,
+      dead_cap_annual_amount_cents = NULL, dead_cap_term_years = NULL, dead_cap_base_season_id = NULL,
       proposal_snapshot_json = ?
     WHERE league_id = ? AND trade_id = ?
-      AND asset_type = 'buyout_obligation'
+      AND asset_type = 'dead_cap'
   `).run(
     IDS.assetRetention,
     JSON.stringify(snapshot),
@@ -740,12 +739,59 @@ function sourceState(database) {
       "retention_years",
       "buyout_obligations",
       "buyout_years",
+      "dead_cap_ledger",
       "future_considerations",
     ].map((tableName) => ({
       tableName,
       rows: database.prepare(`SELECT * FROM ${tableName} ORDER BY id`).all(),
     }))
   );
+}
+
+// Explicit saved-era fixtures: the current API must never create or accept
+// Future Considerations. Durable old proposals and exact receipts remain readable.
+function seedHistoricalFuture(runtime, key, { awaiting = false, acceptanceKey = `${key}-accept`, existing = false } = {}) {
+  const result = create(runtime, key);
+  const tradeId = result.proposal.id;
+  const historicalInput = creationInput({ receivingAssets: [existing
+    ? { type: "future_consideration", futureConsiderationId: IDS.futureConsideration }
+    : { type: "future_consideration_instruction", description: "Saved historical agreement" }] });
+  const teams = preview(runtime, tradeId).teams.map((team) => {
+    const restoredCharge = team.teamId === IDS.teamB ? 75 : -75;
+    return { ...team, cap: { ...team.cap, buyoutCapCents: team.cap.buyoutCapCents + restoredCharge,
+      usageCents: team.cap.usageCents + restoredCharge, spaceCents: team.cap.spaceCents - restoredCharge } };
+  });
+  const snapshot = existing ? { schemaVersion: 1, type: "future_consideration", id: IDS.futureConsideration,
+    description: "Conditional future pick", originatingTradeId: IDS.priorTrade,
+    owingTeamId: IDS.teamA, entitledTeamId: IDS.teamB, version: 1 }
+    : { schemaVersion: 1, type: "future_consideration_instruction", owingTeamId: IDS.teamB,
+      entitledTeamId: IDS.teamA, description: "Saved historical agreement", createsObligationAtAcceptance: true };
+  runtime.database.prepare(`UPDATE trade_assets SET asset_type='future_consideration',
+    future_consideration_id=?, future_consideration_description=?, proposal_snapshot_json=?,
+    dead_cap_annual_amount_cents=NULL, dead_cap_term_years=NULL, dead_cap_base_season_id=NULL
+    WHERE trade_id=? AND asset_type='dead_cap'`).run(existing ? IDS.futureConsideration : null,
+    existing ? null : snapshot.description, JSON.stringify(snapshot), tradeId);
+  runtime.database.prepare("UPDATE idempotency_requests SET request_hash=? WHERE operation='trade.propose' AND client_key=?")
+    .run(creationRequestHash(historicalInput), key);
+  if (awaiting) {
+    const eventId = runtime.secureRandom.id();
+    runtime.database.prepare("UPDATE trades SET responded_at_ms=?,updated_at_ms=?,version=2 WHERE id=?").run(NOW_MS, NOW_MS, tradeId);
+    runtime.database.prepare(`INSERT INTO trade_future_consideration_acceptances
+      (id,league_id,season_id,trade_id,accepted_by_user_id,accepted_by_membership_id,accepted_authority,accepted_at_ms,trade_version_after)
+      VALUES (?,?,?,?,?,?,'manager',?,2)`).run(eventId, IDS.league, IDS.currentSeason, tradeId, IDS.receivingManager, IDS.receivingMembership, NOW_MS);
+    const metadata = { schemaVersion: 1, action: "accept", actorAuthority: "manager", fromStatus: "proposed",
+      toStatus: "awaiting_commissioner_approval", generallyIllegal: false, teams, transfers: [], ownershipTransfers: [], automaticallyCancelledTradeIds: [] };
+    runtime.database.prepare(`INSERT INTO trade_events (id,league_id,season_id,trade_id,actor_user_id,event_type,reason,metadata_json,occurred_at_ms)
+      VALUES (?,?,?,?,?,'proposal_accepted_awaiting_commissioner_approval',NULL,?,?)`)
+      .run(eventId, IDS.league, IDS.currentSeason, tradeId, IDS.receivingManager, JSON.stringify(metadata), NOW_MS);
+    const requestHash = crypto.createHash("sha256").update(JSON.stringify({ leagueId: IDS.league, tradeId,
+      actorUserId: IDS.receivingManager, actorMembershipId: IDS.receivingMembership, actorAuthority: "manager" })).digest("hex");
+    runtime.database.prepare(`INSERT INTO idempotency_requests
+      (id,league_id,actor_user_id,operation,client_key,request_hash,status,result_type,result_id,created_at_ms,completed_at_ms,expires_at_ms)
+      VALUES (?,?,?,'trade.accept',?,?,'completed','trade',?,?,?,?)`).run(runtime.secureRandom.id(), IDS.league,
+      IDS.receivingManager, acceptanceKey, requestHash, tradeId, NOW_MS, NOW_MS, NOW_MS + IDEMPOTENCY_LIFETIME_MS);
+  }
+  return { ...result, historicalInput, acceptanceKey };
 }
 
 function count(database, tableName, where = "") {
@@ -756,7 +802,7 @@ function count(database, tableName, where = "") {
 
 function createRuntime(
   t,
-  { candidateCardSummerSynchronizer, schemaVersion } = {}
+  { candidateCardSummerSynchronizer, schemaVersion, beforeLatestMigration } = {}
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hundo-m5-06-create-"));
   const connection = openDatabase({
@@ -774,6 +820,10 @@ function createRuntime(
   });
   const context = createSqliteRepositoryContext({ database: connection.database });
   seed(context.repositories);
+  if (beforeLatestMigration) {
+    beforeLatestMigration(connection.database, context.repositories);
+    migrateDatabase({ database: connection.database, migrationsDirectory: MIGRATIONS_DIRECTORY, applicationBuildId: "trade-calendar-current", now: () => NOW_MS });
+  }
   const userRepository = createSqliteUserRepository({
     database: connection.database,
   });
@@ -1043,8 +1093,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
     insertContract(runtime.repositories, { id: IDS.prospectContract, yearId: IDS.prospectContractYear, playerId: IDS.prospectPlayer, teamId: IDS.teamA, aavCents: 100, status: "active" });
     runtime.database.prepare("UPDATE contracts SET contract_type = 'fantasy_elc' WHERE id = ?").run(IDS.prospectContract);
     const pending = create(runtime, "buyout-pending", creationInput());
-    const awaiting = create(runtime, "buyout-awaiting", creationInput());
-    assert.equal((await accept(runtime, awaiting.proposal.id, "buyout-awaiting-accept")).proposal.storageStatus, "awaiting_commissioner_approval");
+    const awaiting = seedHistoricalFuture(runtime, "buyout-awaiting", { awaiting: true });
     const notifications = runtime.database.prepare("SELECT * FROM notifications ORDER BY id").all();
     const assets = runtime.database.prepare("SELECT * FROM trade_assets ORDER BY id").all();
     const acceptances = runtime.database.prepare("SELECT * FROM trade_future_consideration_acceptances ORDER BY id").all();
@@ -1112,20 +1161,24 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
   });
 
   test('trade deadline edits preserve assets and completed history while pending offers and expiry follow the new time',async t=>{
-    const runtime=createRuntime(t,{schemaVersion:74}),db=runtime.database;
+    const runtime=createRuntime(t,{schemaVersion:74,beforeLatestMigration(db,repositories){
+      // Exercise migration 75 against populated old rows before current services exist.
+      repositories.trade_assets.insert({id:uuid(990_701),league_id:IDS.league,trade_id:IDS.priorTrade,
+        sequence:1,asset_type:"draft_pick",direction:"proposing_to_receiving",source_team_id:IDS.teamA,destination_team_id:IDS.teamB,
+        draft_pick_id:IDS.draftPick,created_at_ms:NOW_MS-25000});
+      const oldTables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_migrations','application_metadata') ORDER BY name").all().map(r=>r.name);
+      const oldRows=()=>Object.fromEntries(oldTables.map(name=>[name,db.prepare('SELECT * FROM '+name+' ORDER BY rowid').all()]));
+      const old=oldRows(),objects=db.prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+      const {applyMigrations,discoverMigrations}=require('../../src/infrastructure/database/migrate');
+      applyMigrations({database:db,migrations:discoverMigrations({migrationsDirectory:MIGRATIONS_DIRECTORY}).filter(m=>m.id<=75),applicationBuildId:'trade-calendar-migrated',now:()=>NOW_MS});
+      assert.deepEqual(oldRows(),old,'Migration preserves all populated league and proposal rows');
+      for(const row of objects)assert.equal(db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(row.name).sql,row.sql,'Existing schema objects remain unchanged');
+    }}),db=runtime.database;
     const {createSqliteTradeDeadlineChangeRepository}=require('../../src/infrastructure/persistence/sqlite/SqliteTradeDeadlineChangeRepository');
     const {createTradeDeadlineChangeService}=require('../../src/application/services/leagues/createTradeDeadlineChangeService');
     const control=createTradeDeadlineChangeService({repository:createSqliteTradeDeadlineChangeRepository({database:db}),leagueAuthorization:runtime.leagueAuthorization,clock:runtime.clock});
     const scope={leagueId:IDS.league,authenticated:authenticated(IDS.commissioner)};
     const first=create(runtime,'deadline-edit-offer'),second=create(runtime,'deadline-edit-other-offer');
-    const oldTables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_migrations','application_metadata') ORDER BY name").all().map(r=>r.name);
-    const oldRows=()=>Object.fromEntries(oldTables.map(name=>[name,db.prepare('SELECT * FROM '+name+' ORDER BY rowid').all()]));
-    const old=oldRows(),objects=db.prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
-    const {applyMigrations,discoverMigrations}=require('../../src/infrastructure/database/migrate');
-    applyMigrations({database:db,migrations:discoverMigrations({migrationsDirectory:MIGRATIONS_DIRECTORY}).filter(m=>m.id<=75),applicationBuildId:'trade-calendar-migrated',now:()=>NOW_MS});
-    assert.deepEqual(oldRows(),old,'Migration preserves all populated league and proposal rows');
-    for(const row of objects)assert.equal(db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(row.name).sql,row.sql,'Existing schema objects remain unchanged');
-    migrateDatabase({database:db,migrationsDirectory:MIGRATIONS_DIRECTORY,applicationBuildId:'trade-calendar-current',now:()=>NOW_MS});
     const tables=['trade_assets','trade_events','trade_participants','contracts','contract_years','player_ownerships','draft_picks','retention_obligations','buyout_obligations','idempotency_requests'];
     const rows=()=>Object.fromEntries(tables.map(name=>[name,db.prepare('SELECT * FROM '+name+' ORDER BY rowid').all()]));
     const original=rows(),pastTrade=db.prepare('SELECT * FROM trades WHERE id=?').get(IDS.priorTrade);
@@ -1158,19 +1211,22 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
     assert.deepEqual(db.pragma('foreign_key_check'),[]);assert.equal(db.pragma('integrity_check',{simple:true}),'ok');
   });
 
-  test('trade deadline edits retain receiver acceptance and allow later commissioner approval',async t=>{
+  test('trade deadline edits retain historical receiver acceptance but cannot enable disabled Future Considerations',async t=>{
     const runtime=createRuntime(t),db=runtime.database;
     const {createSqliteTradeDeadlineChangeRepository}=require('../../src/infrastructure/persistence/sqlite/SqliteTradeDeadlineChangeRepository');
     const {createTradeDeadlineChangeService}=require('../../src/application/services/leagues/createTradeDeadlineChangeService');
     const service=createTradeDeadlineChangeService({repository:createSqliteTradeDeadlineChangeRepository({database:db}),leagueAuthorization:runtime.leagueAuthorization,clock:runtime.clock});
-    const proposal=create(runtime,'calendar-awaiting-offer',creationInput());
-    await accept(runtime,proposal.proposal.id,'calendar-receiver-accept');
+    const proposal=seedHistoricalFuture(runtime,'calendar-awaiting-offer',{awaiting:true,acceptanceKey:'calendar-receiver-accept'});
     const accepted=db.prepare('SELECT * FROM trade_future_consideration_acceptances').all(),scope={leagueId:IDS.league,authenticated:authenticated(IDS.commissioner)},input={tradeDeadlineAtMs:NOW_MS+4*86400000,reason:'Allow time for approval'};
     const review=service.preview({...scope,input});assert.equal(review.impact.extended,1);
     service.apply({...scope,input:{...input,confirmed:true,previewHash:review.previewHash},idempotencyKey:'calendar-awaiting-extend'});
     assert.deepEqual(db.prepare('SELECT * FROM trade_future_consideration_acceptances').all(),accepted);
     runtime.setNow(TRADE_DEADLINE_MS+1);
-    const result=await approve(runtime,proposal.proposal.id,'calendar-delayed-approval');assert.equal(result.code,'TRADE_APPROVED');
+    const beforeDenied=db.serialize();
+    await assertAsyncAssetReason(()=>approve(runtime,proposal.proposal.id,'calendar-delayed-approval'),TRADE_ASSET_CODES.futureConsiderationsDisabled);
+    assert.deepEqual(db.serialize(),beforeDenied);
+    assert.equal((await accept(runtime,proposal.proposal.id,'calendar-receiver-accept')).replayed,true);
+    assert.deepEqual(db.serialize(),beforeDenied);
     assert.deepEqual(db.pragma('foreign_key_check'),[]);
   });
 
@@ -1192,9 +1248,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
         "requested_retention",
         "prospect_right",
         "draft_pick",
-        "buyout_obligation",
-        "future_consideration",
-        "future_consideration_instruction",
+        "dead_cap",
       ]
     );
     assert.deepEqual(
@@ -1204,9 +1258,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
         "requested_retention",
         "prospect_right",
         "draft_pick",
-        "buyout_obligation",
-        "future_consideration",
-        "future_consideration_instruction",
+        "dead_cap",
       ]
     );
     const requestedRetention = result.proposal.assets[1].snapshot;
@@ -1215,7 +1267,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
     assert.equal(requestedRetention.retentionCeilingCents, 500);
     assert.equal(sourceState(runtime.database), beforeSources);
     assert.equal(count(runtime.database, "trades"), 2);
-    assert.equal(count(runtime.database, "trade_assets"), 7);
+    assert.equal(count(runtime.database, "trade_assets"), 5);
     assert.equal(count(runtime.database, "trade_events"), 1);
     assert.equal(count(runtime.database, "idempotency_requests"), 1);
     assert.equal(count(runtime.database, "league_activity"), 1);
@@ -1235,7 +1287,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
       .prepare("SELECT * FROM league_activity WHERE related_id = ?")
       .get(result.proposal.id);
     assert.equal(activity.event_type, "trade_proposal_created");
-    assert.equal(JSON.parse(activity.metadata_json).assets.length, 7);
+    assert.equal(JSON.parse(activity.metadata_json).assets.length, 5);
     assert.equal(
       runtime.database
         .prepare("SELECT event_type FROM outbox_events WHERE aggregate_id = ?")
@@ -1344,7 +1396,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
     assert.equal(replay.code, "TRADE_PROPOSAL_REPLAYED");
     assert.equal(replay.proposal.id, first.proposal.id);
     assert.equal(count(runtime.database, "trades"), 2);
-    assert.equal(count(runtime.database, "trade_assets"), 7);
+    assert.equal(count(runtime.database, "trade_assets"), 5);
     assert.equal(count(runtime.database, "trade_events"), 1);
     assert.equal(count(runtime.database, "league_activity"), 1);
     assert.equal(count(runtime.database, "outbox_events"), 1);
@@ -1356,11 +1408,63 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
     );
     assert.notEqual(simultaneous.proposal.id, first.proposal.id);
     assert.equal(count(runtime.database, "trades"), 3);
-    assert.equal(count(runtime.database, "trade_assets"), 14);
+    assert.equal(count(runtime.database, "trade_assets"), 10);
     assert.equal(count(runtime.database, "trade_events"), 2);
     assert.equal(count(runtime.database, "league_activity"), 2);
     assert.equal(count(runtime.database, "outbox_events"), 2);
     assert.equal(sourceState(runtime.database).includes("reserved"), false);
+  });
+
+  test("preserves saved named-buyout proposals and exact creation receipts but requires rebuilding before acceptance", async (t) => {
+    const runtime = createRuntime(t);
+    const key = "saved-buyout-proposal";
+    const proposal = create(runtime, key);
+    const historicalInput = creationInput({ receivingAssets: [{ type: "buyout_obligation", buyoutObligationId: IDS.buyout }] });
+    const row = runtime.database.prepare("SELECT * FROM buyout_obligations WHERE id=?").get(IDS.buyout);
+    const snapshot = { schemaVersion: 1, type: "buyout_obligation", id: row.id, contractId: row.contract_id,
+      player: { id: row.player_id, name: "BoughtOut" }, originatingTeamId: row.originating_team_id,
+      responsibleTeamId: row.responsible_team_id, annualPenaltyBasisCents: row.annual_penalty_basis_cents,
+      buyoutTransactionId: row.buyout_transaction_id, version: row.version,
+      years: runtime.database.prepare("SELECT season_id,penalty_cents,status FROM buyout_years WHERE buyout_obligation_id=? ORDER BY season_id").all(IDS.buyout) };
+    runtime.database.prepare(`UPDATE trade_assets SET asset_type='buyout_obligation', buyout_obligation_id=?,
+      proposal_snapshot_json=?,dead_cap_annual_amount_cents=NULL,dead_cap_term_years=NULL,dead_cap_base_season_id=NULL
+      WHERE trade_id=? AND asset_type='dead_cap'`).run(IDS.buyout, JSON.stringify(snapshot), proposal.proposal.id);
+    runtime.database.prepare("UPDATE idempotency_requests SET request_hash=? WHERE operation='trade.propose' AND client_key=?")
+      .run(creationRequestHash(historicalInput), key);
+    const before = runtime.database.serialize();
+    const sources = sourceState(runtime.database);
+    const replay = create(runtime, key, historicalInput);
+    assert.equal(replay.replayed, true);
+    assert.deepEqual(replay.proposal.assets.at(-1).snapshot, snapshot);
+    assert.equal(runtime.readService.read({ leagueId: IDS.league, tradeId: proposal.proposal.id,
+      authenticated: authenticated(IDS.receivingManager) }).proposal.assets.at(-1).type, "buyout_obligation");
+    assertAssetReason(() => create(runtime, "new-named-buyout-proposal", historicalInput), TRADE_ASSET_CODES.legacyBuyoutDisabled);
+    assertAssetReason(() => preview(runtime, proposal.proposal.id), TRADE_ASSET_CODES.legacyBuyoutDisabled);
+    await assertAsyncAssetReason(() => accept(runtime, proposal.proposal.id, "saved-buyout-accept"), TRADE_ASSET_CODES.legacyBuyoutDisabled);
+    assert.deepEqual(runtime.database.serialize(), before);
+    assert.equal(runtime.lateLockBatches.length, 0);
+    assert.equal(respond(runtime, { userId: IDS.manager, tradeId: proposal.proposal.id,
+      action: "cancel", idempotencyKey: "saved-buyout-cancel" }).proposal.storageStatus, "cancelled");
+    assert.equal(sourceState(runtime.database), sources);
+    assert.deepEqual(runtime.database.pragma("foreign_key_check"), []);
+  });
+
+  test("preserves both saved Future Considerations forms without permitting a new proposal or acceptance", async (t) => {
+    for (const existing of [false, true]) {
+      const runtime = createRuntime(t);
+      const key = `saved-future-${existing}`;
+      const saved = seedHistoricalFuture(runtime, key, { existing });
+      const before = runtime.database.serialize();
+      const replay = create(runtime, key, saved.historicalInput);
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.proposal.assets.at(-1).type, existing ? "future_consideration" : "future_consideration_instruction");
+      assertAssetReason(() => create(runtime, `${key}-new`, saved.historicalInput), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+      assertAssetReason(() => preview(runtime, saved.proposal.id), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+      await assertAsyncAssetReason(() => accept(runtime, saved.proposal.id, `${key}-accept`), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+      assert.deepEqual(runtime.database.serialize(), before);
+      assert.equal(runtime.lateLockBatches.length, 0);
+      assert.deepEqual(runtime.database.pragma("foreign_key_check"), []);
+    }
   });
 
   test("rejects new standalone retention without writes while replaying and executing historical evidence", async (t) => {
@@ -1385,7 +1489,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
           { type: "draft_pick", draftPickId: IDS.draftPick },
         ],
         receivingAssets: [
-          { type: "buyout_obligation", buyoutObligationId: IDS.buyout },
+          { type: "dead_cap", annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason },
         ],
       })
     );
@@ -1552,7 +1656,7 @@ describe("M5-06 atomic pending trade-proposal creation", () => {
 
 describe("M5-07 read-only trade acceptance preview", () => {
   for (const [role, userId] of [["commissioner", IDS.commissioner], ["platform administrator", IDS.platformAdministrator]]) {
-    test(`commissioner approval preview permits the current ${role} only after receiver acceptance and stays read-only`, async (t) => {
+    test(`disabled historical Future Considerations stay read-only for the current ${role}`, async (t) => {
       const runtime = createRuntime(t);
       if (userId === IDS.platformAdministrator) {
         runtime.repositories.platform_roles.insert({
@@ -1561,27 +1665,25 @@ describe("M5-07 read-only trade acceptance preview", () => {
           ended_at_ms: null, version: 1,
         });
       }
-      const proposal = create(runtime, `approval-preview-${role}`, creationInput());
+      const pending = seedHistoricalFuture(runtime, `approval-pending-${role}`);
+      const beforePending = runtime.database.serialize();
+      assert.throws(() => preview(runtime, pending.proposal.id, userId), { code: "TEAM_MANAGER_REQUIRED" });
+      assertAssetReason(() => preview(runtime, pending.proposal.id), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+      assert.deepEqual(runtime.database.serialize(), beforePending);
+      const proposal = seedHistoricalFuture(runtime, `approval-preview-${role}`, { awaiting: true });
       const tradeId = proposal.proposal.id;
-      const beforePendingPreview = runtime.database.serialize();
-      assert.throws(() => preview(runtime, tradeId, userId), { code: "TEAM_MANAGER_REQUIRED" });
-      assert.deepEqual(runtime.database.serialize(), beforePendingPreview);
-      await accept(runtime, tradeId, `approval-preview-accept-${role}`);
-
       const before = runtime.database.serialize();
-      const result = preview(runtime, tradeId, userId);
-      assert.equal(result.code, "TRADE_ACCEPTANCE_PREVIEWED");
-      assert.equal(result.proposal.status, "Awaiting Commissioner Approval");
-      assert.equal(result.proposal.version, 2);
-      assert.equal(result.assets.length, 7);
-      assert.deepEqual(runtime.database.serialize(), before);
+      assertAssetReason(() => preview(runtime, tradeId, userId), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+      assertAssetReason(() => preview(runtime, tradeId), TRADE_ASSET_CODES.futureConsiderationsDisabled);
       assert.throws(() => preview(runtime, tradeId, IDS.manager), { code: "TEAM_MANAGER_REQUIRED" });
-      assert.deepEqual(preview(runtime, tradeId).assets, result.assets);
+      const detail = runtime.readService.read({ leagueId: IDS.league, tradeId, authenticated: authenticated(userId) });
+      assert.equal(detail.proposal.status, "Awaiting Commissioner Approval");
+      assert.equal(detail.proposal.version, 2);
+      assert.ok(detail.proposal.assets.some(({ type }) => type.startsWith("future_consideration")));
       assert.deepEqual(runtime.database.serialize(), before);
-
       runtime.database.prepare("UPDATE leagues SET status='frozen', version=version+1 WHERE id=?").run(IDS.league);
       const frozen = runtime.database.serialize();
-      assert.equal(preview(runtime, tradeId, userId).proposal.status, "Awaiting Commissioner Approval");
+      assertAssetReason(() => preview(runtime, tradeId, userId), TRADE_ASSET_CODES.futureConsiderationsDisabled);
       assert.deepEqual(runtime.database.serialize(), frozen);
       runtime.setNow(TRADE_DEADLINE_MS);
       assert.throws(() => preview(runtime, tradeId, userId), (error) => error instanceof TradeLifecyclePolicyError && error.reasonCode.endsWith("WINDOW_CLOSED"));
@@ -1610,9 +1712,7 @@ describe("M5-07 read-only trade acceptance preview", () => {
         "requested_retention",
         "prospect_right",
         "draft_pick",
-        "buyout_obligation",
-        "future_consideration",
-        "future_consideration_instruction",
+        "dead_cap",
       ]
     );
     assert.deepEqual(
@@ -1733,12 +1833,12 @@ describe("M5-07 read-only trade acceptance preview", () => {
       ["draft pick", (database) => database.prepare(
         "UPDATE draft_picks SET current_owner_team_id = ?, updated_at_ms = ?, version = version + 1 WHERE id = ?"
       ).run(IDS.teamB, NOW_MS, IDS.draftPick), TRADE_ASSET_CODES.ineligible],
-      ["buyout", (database) => database.prepare(
+      ["dead cap pool", (database) => database.prepare(
         "UPDATE buyout_obligations SET responsible_team_id = ?, updated_at_ms = ?, version = version + 1 WHERE id = ?"
-      ).run(IDS.teamA, NOW_MS, IDS.buyout), TRADE_ASSET_CODES.ineligible],
-      ["Future Considerations", (database) => database.prepare(
-        "UPDATE future_considerations SET status = 'fulfilled', resolved_at_ms = ?, updated_at_ms = ?, version = version + 1 WHERE id = ?"
-      ).run(NOW_MS, NOW_MS, IDS.futureConsideration), TRADE_ASSET_CODES.ineligible],
+      ).run(IDS.teamA, NOW_MS, IDS.buyout), TRADE_ASSET_CODES.deadCapInsufficient],
+      ["dead cap year", (database) => database.prepare(
+        "UPDATE buyout_years SET status = 'completed' WHERE buyout_obligation_id = ?"
+      ).run(IDS.buyout), TRADE_ASSET_CODES.deadCapInsufficient],
       ["requested retention", (database) => {
         database.prepare(
           "UPDATE retention_obligations SET retained_aav_cents = 101, updated_at_ms = ?, version = version + 1 WHERE id = ?"
@@ -1874,11 +1974,7 @@ describe("M5-08 atomic typed-asset trade execution", () => {
       "execution-primary",
       creationInput()
     );
-    const conflict = create(
-      runtime,
-      "execution-conflict",
-      creationInput()
-    );
+    const conflict = seedHistoricalFuture(runtime, "execution-conflict", { awaiting: true });
     const contractBefore = runtime.database
       .prepare("SELECT * FROM contracts WHERE id = ?")
       .get(IDS.contract);
@@ -1909,43 +2005,6 @@ describe("M5-08 atomic typed-asset trade execution", () => {
       ) VALUES (?, ?, ?, ?, 'F', 1, ?)
     `).run(uuid(970_002), IDS.league, uuid(970_001), IDS.ownership, NOW_MS);
 
-    const competingAwaiting = await accept(
-      runtime,
-      conflict.proposal.id,
-      "accept-conflicting-future-trade"
-    );
-    assert.equal(
-      competingAwaiting.proposal.storageStatus,
-      "awaiting_commissioner_approval"
-    );
-    const sourcesBeforeAcceptance = sourceState(runtime.database);
-    const awaiting = await accept(
-      runtime,
-      acceptedProposal.proposal.id,
-      "accept-every-asset"
-    );
-
-    assert.equal(awaiting.code, "TRADE_AWAITING_COMMISSIONER_APPROVAL");
-    assert.equal(awaiting.proposal.storageStatus, "awaiting_commissioner_approval");
-    assert.equal(awaiting.proposal.version, 2);
-    assert.deepEqual(awaiting.transfers, []);
-    assert.deepEqual(awaiting.lateLock, { status: "not_applicable" });
-    assert.equal(sourceState(runtime.database), sourcesBeforeAcceptance);
-    assert.equal(runtime.lateLockBatches.length, 0);
-    const awaitingRead = runtime.readService.read({
-      leagueId: IDS.league,
-      tradeId: acceptedProposal.proposal.id,
-      authenticated: authenticated(IDS.receivingManager),
-    });
-    assert.equal(
-      awaitingRead.proposal.status,
-      "Awaiting Commissioner Approval"
-    );
-    assert.equal(
-      awaitingRead.proposal.storageStatus,
-      "awaiting_commissioner_approval"
-    );
-
     const beforeDeniedApproval = runtime.database.serialize();
     await assert.rejects(
       () =>
@@ -1959,18 +2018,18 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     );
     assert.equal(beforeDeniedApproval.equals(runtime.database.serialize()), true);
 
-    const result = await approve(
+    const result = await accept(
       runtime,
       acceptedProposal.proposal.id,
-      "approve-every-asset"
+      "accept-every-asset"
     );
 
-    assert.equal(result.code, "TRADE_APPROVED");
+    assert.equal(result.code, "TRADE_ACCEPTED");
     assert.equal(result.replayed, false);
     assert.equal(result.proposal.storageStatus, "completed");
-    assert.equal(result.proposal.version, 3);
+    assert.equal(result.proposal.version, 2);
     assert.equal(result.generallyIllegal, false);
-    assert.equal(result.transfers.length, 7);
+    assert.equal(result.transfers.length, 5);
     assert.deepEqual(result.lateLock, { status: "not_applicable" });
     assert.deepEqual(result.automaticallyCancelledTradeIds, [conflict.proposal.id]);
     const ownership = runtime.database
@@ -2136,7 +2195,9 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     const buyoutAfter = runtime.database
       .prepare("SELECT * FROM buyout_obligations WHERE id = ?")
       .get(IDS.buyout);
-    assert.equal(buyoutAfter.responsible_team_id, IDS.teamA);
+    assert.deepEqual(buyoutAfter, buyoutBefore);
+    assert.deepEqual(runtime.database.prepare("SELECT responsible_team_id, penalty_cents FROM effective_buyout_year_balances WHERE buyout_obligation_id = ?").all(IDS.buyout), [{ responsible_team_id: IDS.teamA, penalty_cents: 75 }]);
+    assert.equal(count(runtime.database, "dead_cap_ledger"), 1);
     assert.equal(
       buyoutAfter.annual_penalty_basis_cents,
       buyoutBefore.annual_penalty_basis_cents
@@ -2160,16 +2221,14 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     const existingFuture = runtime.database
       .prepare("SELECT * FROM future_considerations WHERE id = ?")
       .get(IDS.futureConsideration);
-    assert.equal(existingFuture.status, "cancelled");
-    assert.equal(existingFuture.resolved_at_ms, NOW_MS);
+    assert.equal(existingFuture.status, "outstanding");
+    assert.equal(existingFuture.resolved_at_ms, null);
     const createdFuture = runtime.database
       .prepare(
         "SELECT * FROM future_considerations WHERE originating_trade_id = ? AND id <> ?"
       )
       .get(acceptedProposal.proposal.id, IDS.futureConsideration);
-    assert.equal(createdFuture.owing_team_id, IDS.teamB);
-    assert.equal(createdFuture.receiving_team_id, IDS.teamA);
-    assert.equal(createdFuture.status, "outstanding");
+    assert.equal(createdFuture, undefined);
     assert.equal(
       runtime.database.prepare("SELECT status FROM trades WHERE id = ?")
         .get(conflict.proposal.id).status,
@@ -2186,8 +2245,8 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     assert.equal(count(runtime.database, "ownership_events"), 4);
     assert.equal(count(runtime.database, "contract_events"), 2);
     assert.equal(count(runtime.database, "draft_pick_ownership_events"), 1);
-    assert.equal(count(runtime.database, "league_activity"), 6);
-    assert.equal(count(runtime.database, "outbox_events"), 6);
+    assert.equal(count(runtime.database, "league_activity"), 4);
+    assert.equal(count(runtime.database, "outbox_events"), 4);
     const completedActivity = runtime.database
       .prepare(`
         SELECT * FROM league_activity
@@ -2195,7 +2254,7 @@ describe("M5-08 atomic typed-asset trade execution", () => {
       `)
       .get(acceptedProposal.proposal.id);
     const completedMetadata = JSON.parse(completedActivity.metadata_json);
-    assert.equal(completedMetadata.assets.length, 7);
+    assert.equal(completedMetadata.assets.length, 5);
     assert.equal(completedMetadata.generallyIllegal, false);
     assert.equal(
       completedMetadata.assets.find(({ assetType }) => assetType === "contract")
@@ -2213,42 +2272,16 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     assert.deepEqual(runtime.database.pragma("foreign_key_check"), []);
 
     const bytesAfter = runtime.database.serialize();
-    const acceptanceReplay = await accept(
-      runtime,
-      acceptedProposal.proposal.id,
-      "accept-every-asset"
-    );
-    assert.equal(acceptanceReplay.code, "TRADE_ACCEPTANCE_REPLAYED");
-    assert.equal(acceptanceReplay.replayed, true);
-    assert.equal(
-      acceptanceReplay.proposal.storageStatus,
-      "awaiting_commissioner_approval"
-    );
-    assert.deepEqual(acceptanceReplay.transfers, []);
-    assert.equal(runtime.lateLockBatches.length, 1);
-    assert.equal(bytesAfter.equals(runtime.database.serialize()), true);
-
-    const replay = await approve(
-      runtime,
-      acceptedProposal.proposal.id,
-      "approve-every-asset"
-    );
-    assert.equal(replay.code, "TRADE_APPROVAL_REPLAYED");
+    const replay = await accept(runtime, acceptedProposal.proposal.id, "accept-every-asset");
+    assert.equal(replay.code, "TRADE_ACCEPTANCE_REPLAYED");
     assert.equal(replay.replayed, true);
+    assert.equal(replay.proposal.storageStatus, "completed");
     assert.deepEqual(replay.transfers, result.transfers);
     assert.deepEqual(replay.lateLock, { status: "not_applicable" });
     assert.equal(runtime.lateLockBatches.length, 2);
     assert.deepEqual(runtime.lateLockBatches[1], runtime.lateLockBatches[0]);
     assert.equal(bytesAfter.equals(runtime.database.serialize()), true);
-    await assertAsyncExecutionReason(
-      () =>
-        approve(
-          runtime,
-          acceptedProposal.proposal.id,
-          "second-approval-command"
-        ),
-      TRADE_EXECUTION_CODES.notPending
-    );
+    await assertAsyncExecutionReason(() => accept(runtime, acceptedProposal.proposal.id, "second-acceptance-command"), TRADE_EXECUTION_CODES.notPending);
     assert.equal(bytesAfter.equals(runtime.database.serialize()), true);
 
     const retrade = runtime.service.create({
@@ -2260,7 +2293,7 @@ describe("M5-08 atomic typed-asset trade execution", () => {
           { type: "draft_pick", draftPickId: IDS.draftPick },
         ],
         receivingAssets: [
-          { type: "buyout_obligation", buyoutObligationId: IDS.buyout },
+          { type: "dead_cap", annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason },
         ],
       },
       idempotencyKey: "retrade-pick-proposal",
@@ -2363,16 +2396,12 @@ describe("M5-08 atomic typed-asset trade execution", () => {
 
   test("rejects a tampered awaiting-approval replay receipt without writes", async (t) => {
     const runtime = createRuntime(t);
-    const proposal = create(
-      runtime,
-      "awaiting-replay-tamper",
-      creationInput()
-    );
-    await accept(
-      runtime,
-      proposal.proposal.id,
-      "awaiting-replay-tamper-accept"
-    );
+    const proposal = seedHistoricalFuture(runtime, "awaiting-replay-tamper", { awaiting: true, acceptanceKey: "awaiting-replay-tamper-accept" });
+    const beforeValidReplay = runtime.database.serialize();
+    const replay = await accept(runtime, proposal.proposal.id, "awaiting-replay-tamper-accept");
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.proposal.storageStatus, "awaiting_commissioner_approval");
+    assert.deepEqual(runtime.database.serialize(), beforeValidReplay);
     runtime.database.prepare(`
       UPDATE trade_events
       SET metadata_json = json_set(
@@ -2414,8 +2443,8 @@ describe("M5-08 atomic typed-asset trade execution", () => {
         ],
         receivingAssets: [
           {
-            type: "buyout_obligation",
-            buyoutObligationId: IDS.buyout,
+            type: "dead_cap",
+            annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason,
           },
         ],
       })
@@ -2870,7 +2899,7 @@ describe("M5-08 atomic typed-asset trade execution", () => {
         ],
         receivingAssets: outgoingForward
           ? [{ type: "contract", contractId: uuid(21_001) }]
-          : [{ type: "buyout_obligation", buyoutObligationId: IDS.buyout }],
+          : [{ type: "dead_cap", annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason }],
       }));
       const bytesBefore = runtime.database.serialize();
       const projected = preview(runtime, proposal.proposal.id);
@@ -2902,22 +2931,9 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     });
   }
 
-  test("reruns authoritative validation when a Future Considerations trade is approved", async (t) => {
+  test("rejects disabled historical Future Considerations before any approval transfer", async (t) => {
     const runtime = createRuntime(t);
-    const proposal = create(
-      runtime,
-      "future-approval-revalidation",
-      creationInput()
-    );
-    const accepted = await accept(
-      runtime,
-      proposal.proposal.id,
-      "future-approval-manager-accept"
-    );
-    assert.equal(
-      accepted.proposal.storageStatus,
-      "awaiting_commissioner_approval"
-    );
+    const proposal = seedHistoricalFuture(runtime, "future-approval-revalidation", { awaiting: true });
     runtime.database.prepare(
       `UPDATE draft_picks
        SET current_owner_team_id = ?, updated_at_ms = ?, version = version + 1
@@ -2932,7 +2948,7 @@ describe("M5-08 atomic typed-asset trade execution", () => {
           proposal.proposal.id,
           "future-approval-stale-state"
         ),
-      TRADE_ASSET_CODES.ineligible
+      TRADE_ASSET_CODES.futureConsiderationsDisabled
     );
 
     assert.equal(beforeApproval.equals(runtime.database.serialize()), true);
@@ -2947,18 +2963,9 @@ describe("M5-08 atomic typed-asset trade execution", () => {
     assert.equal(runtime.lateLockBatches.length, 0);
   });
 
-  test("allows an inherited platform administrator to approve without manager completion authority", async (t) => {
+  test("prevents an inherited platform administrator from approving disabled historical Future Considerations", async (t) => {
     const runtime = createRuntime(t);
-    const proposal = create(
-      runtime,
-      "platform-approval-proposal",
-      creationInput()
-    );
-    await accept(
-      runtime,
-      proposal.proposal.id,
-      "platform-approval-manager-accept"
-    );
+    const proposal = seedHistoricalFuture(runtime, "platform-approval-proposal", { awaiting: true });
     runtime.repositories.platform_roles.insert({
       id: uuid(980_001),
       user_id: IDS.platformAdministrator,
@@ -2970,29 +2977,12 @@ describe("M5-08 atomic typed-asset trade execution", () => {
       version: 1,
     });
 
-    const result = await approve(
-      runtime,
-      proposal.proposal.id,
-      "platform-approval-command",
-      IDS.platformAdministrator
-    );
-
-    assert.equal(result.code, "TRADE_APPROVED");
-    assert.equal(result.proposal.storageStatus, "completed");
-    assert.equal(result.event.actorUserId, IDS.platformAdministrator);
-    assert.equal(
-      runtime.database.prepare(
-        "SELECT commissioner_completion_reference FROM trades WHERE id = ?"
-      ).get(proposal.proposal.id).commissioner_completion_reference,
-      result.event.id
-    );
-    assert.equal(
-      runtime.database.prepare(
-        `SELECT actor_authority FROM league_activity
-         WHERE related_id = ? AND event_type = 'trade_completed'`
-      ).get(proposal.proposal.id).actor_authority,
-      "platform_administrator"
-    );
+    const before = runtime.database.serialize();
+    await assertAsyncAssetReason(() => approve(runtime, proposal.proposal.id, "platform-approval-command", IDS.platformAdministrator), TRADE_ASSET_CODES.futureConsiderationsDisabled);
+    await assert.rejects(() => approve(runtime, proposal.proposal.id, "manager-approval-command", IDS.receivingManager), { code: "LEAGUE_COMMISSIONER_REQUIRED" });
+    assert.equal(runtime.readService.read({ leagueId: IDS.league, tradeId: proposal.proposal.id, authenticated: authenticated(IDS.platformAdministrator) }).proposal.storageStatus, "awaiting_commissioner_approval");
+    assert.deepEqual(runtime.database.serialize(), before);
+    assert.equal(runtime.lateLockBatches.length, 0);
   });
 });
 
@@ -3011,17 +3001,8 @@ describe("M5-07 atomic proposal response and cancellation", () => {
       },
     ]) {
       const runtime = createRuntime(t);
-      const proposal = create(
-        runtime,
-        `awaiting-${scenario.action}`,
-        creationInput()
-      );
+      const proposal = seedHistoricalFuture(runtime, `awaiting-${scenario.action}`, { awaiting: true });
       const beforeSources = sourceState(runtime.database);
-      await accept(
-        runtime,
-        proposal.proposal.id,
-        `awaiting-${scenario.action}-accept`
-      );
 
       const result = respond(runtime, {
         userId: scenario.userId,
@@ -3087,7 +3068,7 @@ describe("M5-07 atomic proposal response and cancellation", () => {
     assert.equal(rejected.event.type, "proposal_rejected");
     assert.equal(rejected.event.actorUserId, IDS.receivingManager);
     assert.equal(sourceState(runtime.database), beforeSources);
-    assert.equal(count(runtime.database, "trade_assets"), 7);
+    assert.equal(count(runtime.database, "trade_assets"), 5);
 
     const replay = respond(runtime, {
       userId: IDS.receivingManager,
@@ -3336,17 +3317,8 @@ describe("M5-07 durable proposal expiry", () => {
   }
   test("expires an awaiting-commissioner-approval proposal without transfers", async (t) => {
     const runtime = createRuntime(t);
-    const proposal = create(
-      runtime,
-      "awaiting-approval-expiry",
-      creationInput()
-    );
+    const proposal = seedHistoricalFuture(runtime, "awaiting-approval-expiry", { awaiting: true });
     const beforeSources = sourceState(runtime.database);
-    await accept(
-      runtime,
-      proposal.proposal.id,
-      "awaiting-approval-expiry-accept"
-    );
     runtime.setNow(TRADE_DEADLINE_MS);
 
     const result = await runtime.expiryJob.run();
@@ -3886,8 +3858,8 @@ describe("M5-10 commissioner trade reversal and recovery routing", () => {
         ],
         receivingAssets: [
           {
-            type: "buyout_obligation",
-            buyoutObligationId: IDS.buyout,
+            type: "dead_cap",
+            annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason,
           },
         ],
       })
@@ -4116,7 +4088,7 @@ describe("M5-10 commissioner trade reversal and recovery routing", () => {
       true,
       JSON.stringify(previewed.preview.mismatches)
     );
-    assert.equal(previewed.preview.assets.length, 7);
+    assert.equal(previewed.preview.assets.length, 5);
     assert.equal(beforePreview.equals(runtime.database.serialize()), true);
 
     const beforeWrongRoute = runtime.database.serialize();
@@ -4138,7 +4110,7 @@ describe("M5-10 commissioner trade reversal and recovery routing", () => {
     );
     assert.equal(reversed.code, "TRADE_REVERSED");
     assert.equal(reversed.trade.storageStatus, "reversed");
-    assert.equal(reversed.trade.version, 4);
+    assert.equal(reversed.trade.version, 3);
     assert.deepEqual(reversed.lateLock, { status: "not_applicable" });
     assert.equal(
       Object.hasOwn(reversed.event.metadata, "ownershipTenureMappings"),
@@ -4336,17 +4308,15 @@ describe("M5-10 commissioner trade reversal and recovery routing", () => {
     const createdRetention = createdAssets.find(
       (asset) => asset.asset_type === "requested_retention"
     );
-    const createdConsideration = createdAssets.find(
-      (asset) => asset.future_consideration_description !== null
-    );
+    assert.equal(createdAssets.some((asset) => asset.future_consideration_description !== null), false);
     assert.equal(
       runtime.database.prepare("SELECT COUNT(*) AS count FROM retention_obligations WHERE id = ?")
         .get(createdRetention.id).count,
       0
     );
     assert.equal(
-      runtime.database.prepare("SELECT COUNT(*) AS count FROM future_considerations WHERE id = ?")
-        .get(createdConsideration.id).count,
+      runtime.database.prepare("SELECT COUNT(*) AS count FROM future_considerations WHERE originating_trade_id = ?")
+        .get(proposal.proposal.id).count,
       0
     );
     assert.equal(count(runtime.database, "commissioner_corrections"), 1);
@@ -4410,11 +4380,10 @@ describe("M5-10 commissioner trade reversal and recovery routing", () => {
       }],
       [TRADE_REVERSAL_REASON_CODES.createdObligationMissing, (runtime, tradeId) => {
         const createdId = runtime.database.prepare(
-          "SELECT id FROM trade_assets WHERE trade_id = ? AND future_consideration_description IS NOT NULL"
+          "SELECT id FROM trade_assets WHERE trade_id = ? AND asset_type = 'requested_retention'"
         ).get(tradeId).id;
-        runtime.database.prepare(
-          "DELETE FROM future_considerations WHERE id = ?"
-        ).run(createdId);
+        runtime.database.prepare("DELETE FROM retention_years WHERE retention_obligation_id = ?").run(createdId);
+        runtime.database.prepare("DELETE FROM retention_obligations WHERE id = ?").run(createdId);
       }],
       [TRADE_REVERSAL_REASON_CODES.createdObligationChanged, (runtime, tradeId) => {
         const createdId = runtime.database.prepare(

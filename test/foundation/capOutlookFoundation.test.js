@@ -6,6 +6,8 @@ const test = require("node:test");
 const { buildCapOutlook } = require("../../src/domain/contracts/capOutlookPolicy");
 const { openDatabase } = require("../../src/infrastructure/database/connection");
 const { createSqliteTeamWorkspaceRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteTeamWorkspaceRepository");
+const { createSqliteDeadCapRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteDeadCapRepository");
+const { safeWorkspace } = require("../../src/application/services/leagues/createTeamWorkspaceService");
 const { createReleaseQaFixture } = require("../../src/operations/release/createReleaseQaFixture");
 const { FIXTURE_NOW_MS, fixtureId } = require("../../src/operations/release/releaseQaFixtureContract");
 
@@ -103,4 +105,35 @@ test("SQLite outlook reads exact league/team schedules, future buyouts and reten
     }
   }
   assert.equal(database.prepare("SELECT total_changes() AS total").get().total, before);
+  database.exec("PRAGMA query_only = OFF");
+  const asset = database.prepare("SELECT * FROM trade_assets WHERE league_id=? AND asset_type='dead_cap'").get(leagueId);
+  const sourceBefore = repository.read({ leagueId, teamId: asset.source_team_id });
+  const destinationBefore = repository.read({ leagueId, teamId: asset.destination_team_id });
+  const originalYears = database.prepare("SELECT * FROM buyout_years ORDER BY id").all();
+  const deadCap = createSqliteDeadCapRepository({ database });
+  database.transaction(() => {
+    const snapshot = deadCap.plan({ leagueId, teamId: asset.source_team_id, baseSeasonId: asset.dead_cap_base_season_id,
+      annualAmountCents: 25, termYears: 2 });
+    database.prepare("UPDATE trade_assets SET dead_cap_annual_amount_cents=25,dead_cap_term_years=2,proposal_snapshot_json=? WHERE id=?")
+      .run(JSON.stringify(snapshot), asset.id);
+    deadCap.transfer({ leagueId, tradeId: asset.trade_id, assetId: asset.id, sourceTeamId: asset.source_team_id,
+      destinationTeamId: asset.destination_team_id, snapshot, nowMs: FIXTURE_NOW_MS + 60_000 });
+  }).immediate();
+  database.exec("PRAGMA query_only = ON");
+  const afterTransfer = database.prepare("SELECT total_changes() AS total").get().total;
+  for (const [teamId, prior, sign] of [[asset.source_team_id, sourceBefore, -1], [asset.destination_team_id, destinationBefore, 1]]) {
+    const record = repository.read({ leagueId, teamId });
+    assert.equal(record.cap.breakdown.buyoutCents, prior.cap.breakdown.buyoutCents + sign * 25);
+    assert.equal(record.cap.capUsageCents, prior.cap.capUsageCents + sign * 25);
+    assert.deepEqual(record.capOutlook.seasons.slice(0, 2).map(season => season.buyoutPenaltyCents),
+      prior.capOutlook.seasons.slice(0, 2).map(season => season.buyoutPenaltyCents + sign * 25));
+    const workspace = safeWorkspace(record, FIXTURE_NOW_MS, true);
+    assert.deepEqual(workspace.tradeAssets.deadCap.years.map(year => year.amountCents),
+      record.capOutlook.seasons.slice(0, 2).map(season => season.buyoutPenaltyCents));
+    assert.deepEqual(workspace.tradeAssets.buyouts, []);
+    assert.deepEqual(workspace.tradeAssets.futureConsiderations, []);
+    assert(!JSON.stringify(workspace.tradeAssets.deadCap).includes("player"));
+  }
+  assert.deepEqual(database.prepare("SELECT * FROM buyout_years ORDER BY id").all(), originalYears);
+  assert.equal(database.prepare("SELECT total_changes() AS total").get().total, afterTransfer);
 });

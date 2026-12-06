@@ -53,11 +53,15 @@ async function runTradeVisibilityFlow(t, { createRuntime, IDS, NOW_MS, authentic
       db.prepare('UPDATE draft_picks SET current_owner_team_id = ? WHERE id = ?').run(thirdTeam, IDS.draftPick);
       input = { proposingTeamId: IDS.teamA, participants: [
         { teamId: IDS.teamA, assets: [{ type: 'contract', contractId: IDS.contract, destinationTeamId: IDS.teamB }, { type: 'requested_retention', contractId: IDS.contract, retainedAavCents: 400, destinationTeamId: IDS.teamB }, { type: 'prospect_right', playerId: IDS.prospectPlayer, destinationTeamId: thirdTeam }] },
-        { teamId: IDS.teamB, assets: [{ type: 'buyout_obligation', buyoutObligationId: IDS.buyout, destinationTeamId: thirdTeam }, ...(future ? [{ type: 'future_consideration_instruction', description: 'Secret future agreement', destinationTeamId: IDS.teamA }] : [])] },
+        { teamId: IDS.teamB, assets: [{ type: 'dead_cap', annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason, destinationTeamId: thirdTeam }] },
         { teamId: thirdTeam, assets: [{ type: 'draft_pick', draftPickId: IDS.draftPick, destinationTeamId: IDS.teamA }] },
       ] };
     }
-    return runtime.service.create({ leagueId: IDS.league, authenticated: authenticated(), idempotencyKey: `privacy-create-${serial++}`, input }).proposal.id;
+    const tradeId = runtime.service.create({ leagueId: IDS.league, authenticated: authenticated(), idempotencyKey: `privacy-create-${serial++}`, input }).proposal.id;
+    if (future) db.prepare(`UPDATE trade_assets SET asset_type = 'future_consideration', future_consideration_description = 'Secret future agreement',
+      dead_cap_annual_amount_cents = NULL, dead_cap_term_years = NULL, dead_cap_base_season_id = NULL, proposal_snapshot_json = ?
+      WHERE trade_id = ? AND asset_type = 'dead_cap'`).run(JSON.stringify({ schemaVersion: 1, type: 'future_consideration_instruction', description: 'Secret future agreement' }), tradeId);
+    return tradeId;
   }
   async function hidden(id, user = outsider) {
     const bytes = db.serialize();
@@ -118,15 +122,15 @@ async function runTradeVisibilityFlow(t, { createRuntime, IDS, NOW_MS, authentic
       assert(db.prepare('SELECT display_summary FROM league_activity WHERE related_type = ? AND related_id = ?').all('trade', id).every(row => row.display_summary === oldSummary));
       assert(before.equals(db.serialize()), 'legacy wording is projected without changing saved history');
     });
-    await scenario(`${three ? 'three' : 'two'} teams: commissioner sees only accepted future-considerations review`, async () => {
+    await scenario(`${three ? 'three' : 'two'} teams: retired future offers remain private and cannot receive new acceptance`, async () => {
       const id = create(three, true); await hidden(id, IDS.commissioner);
-      assert.equal((await request(`/trades/${id}/accept`, IDS.receivingManager, {})).status, 200);
-      if (three) { await hidden(id, IDS.commissioner); assert.equal((await request(`/trades/${id}/accept`, thirdUser, {})).status, 200); }
-      await hidden(id); await visible(id, IDS.commissioner);
-      assert.equal((await request(`/trades/${id}/acceptance-preview`, IDS.commissioner)).status, 200);
+      const before = db.serialize();
+      assert.equal((await request(`/trades/${id}/accept`, IDS.receivingManager, {})).status, 409);
+      if (three) assert.equal((await request(`/trades/${id}/accept`, thirdUser, {})).status, 409);
+      await hidden(id); await hidden(id, IDS.commissioner);
       assert.equal((await request(`/trades/${id}/acceptance-preview`, outsider)).status, 403);
-      assert.equal((await request(`/trades/${id}/approve`, IDS.commissioner, {})).status, 200);
-      await visible(id, outsider);
+      assert.equal((await request(`/trades/${id}/approve`, IDS.commissioner, {})).status, 409);
+      assert.equal(before.equals(db.serialize()), true);
     });
   }
   await scenario('revoked assignments lose access immediately; another team cannot counter', async () => {
@@ -171,11 +175,14 @@ async function runTradeVisibilityFlow(t, { createRuntime, IDS, NOW_MS, authentic
     assert.equal(otherLeague.status, 404);
     assert.equal(before.equals(db.serialize()), true);
   });
-  await scenario('inherited administrator review is restricted to accepted future considerations', async () => {
+  await scenario('inherited administrator cannot complete a retired future offer or bypass its privacy', async () => {
     runtime.repositories.platform_roles.insert({ id: uuid(90), user_id: IDS.platformAdministrator, role: 'platform_administrator', status: 'active', granted_by_user_id: IDS.commissioner, granted_at_ms: NOW_MS - 1000, ended_at_ms: null, version: 1 });
     const id = create(false, true); await hidden(id, IDS.platformAdministrator);
-    assert.equal((await request(`/trades/${id}/accept`, IDS.receivingManager, {})).status, 200);
-    await visible(id, IDS.platformAdministrator);
+    const before = db.serialize();
+    assert.equal((await request(`/trades/${id}/accept`, IDS.receivingManager, {})).status, 409);
+    assert.equal((await request(`/trades/${id}/approve`, IDS.platformAdministrator, {})).status, 409);
+    assert.equal(before.equals(db.serialize()), true);
+    await hidden(id, IDS.platformAdministrator);
     assert.equal((await request(`/trades/${id}/cancel`, IDS.manager, {})).status, 200);
     await hidden(id, IDS.platformAdministrator); await hidden(id, IDS.commissioner);
   });

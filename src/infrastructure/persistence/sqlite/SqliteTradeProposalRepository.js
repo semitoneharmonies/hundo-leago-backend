@@ -1,11 +1,14 @@
 const crypto = require("node:crypto");
 const { createSqliteTradeParticipants } = require("./SqliteTradeParticipants");
 const { createSqliteTradeVisibility } = require("./SqliteTradeVisibility");
+const { createSqliteDeadCapRepository } = require("./SqliteDeadCapRepository");
 
 const {
   TRADE_ASSET_CODES,
   TradeAssetPolicyError,
   assertNewTradeProposalAssetTypes,
+  assertActiveTradeAssetTypes,
+  publicTradeAssetSnapshot,
   assertSnapshot,
   validateTradeProposalCreationCommand,
 } = require("../../../domain/trades/tradeAssetPolicy");
@@ -246,6 +249,7 @@ function createSqliteTradeProposalRepository({
   }
   const participants = createSqliteTradeParticipants(database);
   const tradeVisibility = createSqliteTradeVisibility(database);
+  const deadCap = createSqliteDeadCapRepository({ database });
   let notificationsRepository;
   let publicationWriter;
   let cancellationWriter;
@@ -546,14 +550,16 @@ function createSqliteTradeProposalRepository({
         draft_pick_id, retention_obligation_id, buyout_obligation_id,
         future_consideration_id, requested_retention_contract_id,
         requested_retention_cents, future_consideration_description,
-        proposal_snapshot_json, asset_model_version, sequence, created_at_ms
+        proposal_snapshot_json, asset_model_version, sequence, created_at_ms,
+        dead_cap_annual_amount_cents, dead_cap_term_years, dead_cap_base_season_id
       ) VALUES (
         @id, @leagueId, @tradeId, @direction, @sourceTeamId,
         @destinationTeamId, @assetType, @contractId, @playerId,
         @draftPickId, @retentionObligationId, @buyoutObligationId,
         @futureConsiderationId, @requestedRetentionContractId,
         @requestedRetentionCents, @futureConsiderationDescription,
-        @proposalSnapshotJson, 2, @sequence, @createdAtMs
+        @proposalSnapshotJson, 2, @sequence, @createdAtMs,
+        @deadCapAnnualAmountCents, @deadCapTermYears, @deadCapBaseSeasonId
       )
     `);
     insertEventStatement = database.prepare(`
@@ -1025,14 +1031,14 @@ function createSqliteTradeProposalRepository({
         buyout.id,
         buyout.contract_id,
         buyout.player_id,
-        buyout.responsible_team_id,
+        buyout_year.responsible_team_id,
         buyout_year.penalty_cents AS amount_cents
       FROM buyout_obligations AS buyout
-      JOIN buyout_years AS buyout_year
+      JOIN effective_buyout_year_balances AS buyout_year
         ON buyout_year.league_id = buyout.league_id
        AND buyout_year.buyout_obligation_id = buyout.id
       WHERE buyout.league_id = @leagueId
-        AND buyout.responsible_team_id IN (
+        AND buyout_year.responsible_team_id IN (
           SELECT value FROM json_each(@participantIdsJson)
         )
         AND buyout.status = 'active'
@@ -1621,6 +1627,7 @@ function createSqliteTradeProposalRepository({
 
   function snapshotAssets(command) {
     const snapshots = [];
+    const reservedDeadCapByTeam = new Map();
     const contractSnapshots = new Map();
     const selectedPlayerIds = new Set();
     for (const asset of command.assets) {
@@ -1653,6 +1660,24 @@ function createSqliteTradeProposalRepository({
         case "buyout_obligation":
           snapshot = buyoutSnapshot(command, asset);
           break;
+        case "dead_cap": {
+          const reservedAllocations = reservedDeadCapByTeam.get(asset.sourceTeamId) || [];
+          const input = { leagueId: command.leagueId, teamId: asset.sourceTeamId,
+            baseSeasonId: asset.deadCapBaseSeasonId, reservedAllocations };
+          if (asset.deadCapBaseSeasonId !== command.seasonId) policyFail(TRADE_ASSET_CODES.deadCapStaleSeason);
+          snapshot = deadCap.plan({ ...input, annualAmountCents: asset.deadCapAnnualAmountCents,
+            termYears: asset.deadCapTermYears });
+          if (asset.deadCapSnapshot && (asset.deadCapSnapshot.baseSeasonId !== snapshot.baseSeasonId ||
+            asset.deadCapSnapshot.annualAmountCents !== snapshot.annualAmountCents ||
+            asset.deadCapSnapshot.termYears !== snapshot.termYears ||
+            !Array.isArray(asset.deadCapSnapshot.years) || asset.deadCapSnapshot.years.length !== snapshot.years.length ||
+            asset.deadCapSnapshot.years.some((year, index) => year.seasonId !== snapshot.years[index].seasonId ||
+              year.amountCents !== snapshot.years[index].amountCents || year.seasonOrder !== snapshot.years[index].seasonOrder))) {
+            policyFail(TRADE_ASSET_CODES.deadCapInvalid);
+          }
+          reservedDeadCapByTeam.set(asset.sourceTeamId, [...reservedAllocations, ...snapshot.allocations]);
+          break;
+        }
         case "future_consideration":
         case "future_consideration_instruction":
           snapshot = futureConsiderationSnapshot(command, asset);
@@ -1797,6 +1822,12 @@ function createSqliteTradeProposalRepository({
       requestedRetentionContractId: row.requested_retention_contract_id,
       requestedRetentionCents: row.requested_retention_cents,
       futureConsiderationDescription: row.future_consideration_description,
+      ...(row.asset_type === "dead_cap" ? {
+        deadCapBaseSeasonId: row.dead_cap_base_season_id,
+        deadCapAnnualAmountCents: row.dead_cap_annual_amount_cents,
+        deadCapTermYears: row.dead_cap_term_years,
+        deadCapSnapshot: JSON.parse(row.proposal_snapshot_json),
+      } : {}),
       sequence: row.sequence,
       createdAtMs: row.created_at_ms,
     });
@@ -2103,6 +2134,12 @@ function createSqliteTradeProposalRepository({
             (candidate) => candidate.id === asset.buyoutObligationId
           ).responsible_team_id = asset.destinationTeamId;
           break;
+        case "dead_cap":
+          buyouts.push(
+            { id: asset.id + ":out", responsible_team_id: asset.sourceTeamId, amount_cents: -currentSnapshot.annualAmountCents },
+            { id: asset.id + ":in", responsible_team_id: asset.destinationTeamId, amount_cents: currentSnapshot.annualAmountCents }
+          );
+          break;
         case "requested_retention":
           retentions.push({
             id: asset.id,
@@ -2160,6 +2197,7 @@ function createSqliteTradeProposalRepository({
     assertTradeAcceptancePreviewState({ command, context });
     assertActiveParticipants(command);
     const persistedAssets = listTradeAssetsStatement.all(command);
+    assertActiveTradeAssetTypes(persistedAssets);
     if (persistedAssets.length < 2) {
       throw repositoryError(
         REPOSITORY_ERROR_CODES.schemaIncompatible,
@@ -2303,6 +2341,9 @@ function createSqliteTradeProposalRepository({
     for (const asset of assets) {
       insertAssetStatement.run({
         ...asset,
+        deadCapBaseSeasonId: asset.deadCapBaseSeasonId ?? null,
+        deadCapAnnualAmountCents: asset.deadCapAnnualAmountCents ?? null,
+        deadCapTermYears: asset.deadCapTermYears ?? null,
         leagueId: command.leagueId,
         tradeId: command.tradeId,
       });
@@ -2339,7 +2380,7 @@ function createSqliteTradeProposalRepository({
           direction: asset.direction,
           sourceTeamId: asset.sourceTeamId,
           destinationTeamId: asset.destinationTeamId,
-          snapshot: JSON.parse(asset.proposalSnapshotJson),
+          snapshot: publicTradeAssetSnapshot(JSON.parse(asset.proposalSnapshotJson)),
         })),
       },
       occurredAtMs: command.createdAtMs,
@@ -3511,6 +3552,11 @@ function createSqliteTradeProposalRepository({
             })
           );
           break;
+        case "dead_cap":
+          deadCap.transfer({ leagueId: command.leagueId, tradeId: command.tradeId, assetId: asset.id,
+            sourceTeamId: asset.source_team_id, destinationTeamId: asset.destination_team_id,
+            snapshot: current, nowMs: command.occurredAtMs });
+          break;
         case "requested_retention": {
           const retentionObligationId = asset.id;
           insertExecutionRetentionStatement.run({
@@ -3677,8 +3723,8 @@ function createSqliteTradeProposalRepository({
               : asset.asset_type,
           sourceTeamId: asset.source_team_id,
           destinationTeamId: asset.destination_team_id,
-          proposalSnapshot: asset.proposalSnapshot,
-          executionSnapshot: asset.currentSnapshot,
+          proposalSnapshot: publicTradeAssetSnapshot(asset.proposalSnapshot),
+          executionSnapshot: publicTradeAssetSnapshot(asset.currentSnapshot),
           plannedRosterSlotNumber: asset.plannedRosterSlotNumber,
         })),
         automaticallyCancelledTradeIds,
@@ -3910,7 +3956,7 @@ function createSqliteTradeProposalRepository({
                     : asset.asset_type,
                 sequence: asset.sequence,
                 snapshot: Object.freeze(
-                  JSON.parse(asset.proposal_snapshot_json)
+                  publicTradeAssetSnapshot(JSON.parse(asset.proposal_snapshot_json))
                 ),
               })
             )

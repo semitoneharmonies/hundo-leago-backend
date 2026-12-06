@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const { createSqliteTradeParticipants } = require("./SqliteTradeParticipants");
+const { createSqliteDeadCapRepository } = require("./SqliteDeadCapRepository");
 
 const {
   TRADE_REVERSAL_CODES,
@@ -225,6 +226,16 @@ function validSnapshotShape(snapshot, asset) {
         validVersion(snapshot.version) &&
         Array.isArray(snapshot.years)
       );
+    case "dead_cap":
+      return asset.asset_type === "dead_cap" &&
+        UUID_PATTERN.test(snapshot.baseSeasonId || "") &&
+        snapshot.baseSeasonId === asset.dead_cap_base_season_id &&
+        snapshot.annualAmountCents === asset.dead_cap_annual_amount_cents &&
+        snapshot.termYears === asset.dead_cap_term_years &&
+        Number.isSafeInteger(snapshot.annualAmountCents) && snapshot.annualAmountCents > 0 && snapshot.annualAmountCents % 25 === 0 &&
+        Number.isSafeInteger(snapshot.termYears) && snapshot.termYears > 0 &&
+        Array.isArray(snapshot.years) && snapshot.years.length === snapshot.termYears &&
+        Array.isArray(snapshot.allocations) && snapshot.allocations.length > 0;
     case "requested_retention":
       return (
         asset.asset_type === "requested_retention" &&
@@ -271,6 +282,7 @@ function createSqliteTradeReversalRepository({
   candidateCardSummerSynchronizer,
   leagueOutboxWriter,
 } = {}) {
+  const deadCap = createSqliteDeadCapRepository({ database });
   if (
     !candidateCardSummerSynchronizer ||
     typeof candidateCardSummerSynchronizer.synchronize !== "function"
@@ -1003,6 +1015,11 @@ function createSqliteTradeReversalRepository({
         case "retention_obligation":
         case "buyout_obligation": {
           const isRetention = snapshot.type === "retention_obligation";
+          if (!isRetention && deadCap.hasAllocationsForObligation({ leagueId: command.leagueId,
+            buyoutObligationId: snapshot.id })) {
+            mismatch(TRADE_REVERSAL_REASON_CODES.obligationChanged);
+            break;
+          }
           const obligation = row(
             isRetention ? findRetentionStatement : findBuyoutStatement,
             command,
@@ -1055,6 +1072,12 @@ function createSqliteTradeReversalRepository({
               mismatch(TRADE_REVERSAL_REASON_CODES.obligationChanged);
             }
           }
+          break;
+        }
+        case "dead_cap": {
+          const result = deadCap.assessReversal({ leagueId: command.leagueId, tradeId: command.tradeId,
+            assetId: asset.id, sourceTeamId: asset.source_team_id, destinationTeamId: asset.destination_team_id });
+          if (!result.eligible) mismatch(TRADE_REVERSAL_REASON_CODES.obligationChanged);
           break;
         }
         case "requested_retention": {
@@ -1932,6 +1955,9 @@ function createSqliteTradeReversalRepository({
           buyoutObligationId: snapshot.id,
           postVersion: snapshot.version + 1,
         }));
+      } else if (snapshot.type === "dead_cap") {
+        deadCap.reverse({ leagueId: command.leagueId, tradeId: command.tradeId, assetId: asset.id,
+          sourceTeamId: asset.source_team_id, destinationTeamId: asset.destination_team_id, nowMs: command.occurredAtMs });
       } else if (snapshot.type === "requested_retention") {
         deleteRetentionYearsStatement.run({ ...base, id: asset.id });
         requireChange(deleteRetentionStatement.run({ ...base, id: asset.id }));

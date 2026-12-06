@@ -1317,8 +1317,10 @@ function insertAuctionAndTrades(
           contractId: leagueState.contracts.activeForward6.id,
         },
         {
-          type: "buyout_obligation",
-          buyoutObligationId: leagueState.buyoutId,
+          type: "dead_cap",
+          annualAmountCents: INVALID_CAP_BUYOUT_PENALTY_CENTS,
+          termYears: 1,
+          baseSeasonId: league.seasons[0].id,
         },
       ],
       receivingAssets: [{

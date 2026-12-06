@@ -10,6 +10,12 @@ const SAFE_MESSAGES = Object.freeze({
   TRADE_WINDOW_CLOSED: "Trading is not open for this league. Check the draft status and league trade deadline.",
   TRADE_REQUEST_FAILED: "The trade request could not be completed.",
   TRADE_REQUEST_TOO_LARGE: "The trade request is too large.",
+  TRADE_DEAD_CAP_INVALID: "Choose a positive dead-cap amount in $0.25 steps and a whole number of years.",
+  TRADE_DEAD_CAP_STALE_SEASON: "The season changed. Rebuild the dead-cap portion of this trade.",
+  TRADE_DEAD_CAP_INSUFFICIENT: "The sending team does not have enough available dead cap in every selected year.",
+  TRADE_DEAD_CAP_DEPENDENCY: "This dead cap has changed or moved in a later trade. Rebuild the offer.",
+  TRADE_FUTURE_CONSIDERATIONS_DISABLED: "Future Considerations are no longer supported. Rebuild the trade without them.",
+  TRADE_BUYOUT_REBUILD_REQUIRED: "Player-linked buyout trades are no longer supported. Rebuild this offer using an amount and term of dead cap.",
 });
 
 function assertMethod(value, method, description) {
@@ -82,6 +88,10 @@ function createTradeRouter({
 
   function mapError(request, response, caught) {
     const code = caught?.reasonCode || caught?.code || "";
+    if (["TRADE_DEAD_CAP_INVALID", "TRADE_DEAD_CAP_STALE_SEASON", "TRADE_DEAD_CAP_INSUFFICIENT",
+      "TRADE_DEAD_CAP_DEPENDENCY", "TRADE_FUTURE_CONSIDERATIONS_DISABLED", "TRADE_BUYOUT_REBUILD_REQUIRED"].includes(code)) {
+      return failure(request, response, code === "TRADE_DEAD_CAP_INVALID" ? 400 : 409, code);
+    }
     if (code === "TRADE_PROPOSAL_FOUNDATION_WINDOW_CLOSED") {
       return failure(request, response, 409, "TRADE_WINDOW_CLOSED");
     }

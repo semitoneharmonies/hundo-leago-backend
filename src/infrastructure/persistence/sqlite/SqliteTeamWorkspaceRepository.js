@@ -1,4 +1,5 @@
 const {createLeagueScoringRuleReader,withLeagueScoring} = require('./leagueScoringRules');
+const { createSqliteDeadCapRepository } = require("./SqliteDeadCapRepository");
 const { createInjuryReader } = require('./SqlitePlayerInjuryRepository');
 const { injuryProjection } = require('../../../domain/players/injuryStatusPolicy');
 const {
@@ -36,6 +37,7 @@ function freezeRows(rows) {
 function createSqliteTeamWorkspaceRepository({ database, expandedScoringEnabled = false, nowMs = Date.now } = {}) {
   const readInjury = createInjuryReader(database);
   const capRepository = createSqliteCapReadRepository({ database });
+  const deadCap = createSqliteDeadCapRepository({ database });
   const readCapOutlook = createSqliteCapOutlookReader({ database });
   const expandedSchema = database.pragma("user_version", { simple: true }) >= 57;
   let scopeStatement;
@@ -271,20 +273,21 @@ function createSqliteTeamWorkspaceRepository({ database, expandedScoringEnabled 
         year.penalty_cents,
         COALESCE((
           SELECT COUNT(*)
-          FROM buyout_years AS remaining
+          FROM effective_buyout_year_balances AS remaining
           WHERE remaining.league_id = obligation.league_id
             AND remaining.buyout_obligation_id = obligation.id
+            AND remaining.responsible_team_id = @teamId
             AND remaining.status IN ('current', 'future')
         ), 0) AS remaining_years
       FROM buyout_obligations AS obligation
-      INNER JOIN buyout_years AS year
+      INNER JOIN effective_buyout_year_balances AS year
         ON year.league_id = obligation.league_id
        AND year.buyout_obligation_id = obligation.id
        AND year.season_id = @seasonId
        AND year.status = 'current'
       INNER JOIN players AS player ON player.id = obligation.player_id
       WHERE obligation.league_id = @leagueId
-        AND obligation.responsible_team_id = @teamId
+        AND year.responsible_team_id = @teamId
         AND obligation.status = 'active'
       ORDER BY player.full_name ASC, obligation.id ASC
     `);
@@ -505,6 +508,8 @@ function createSqliteTeamWorkspaceRepository({ database, expandedScoringEnabled 
           draftPicks: freezeRows(draftPicksStatement.all(scoped)),
           retentions: freezeRows(retentionsStatement.all(scoped)),
           buyouts: freezeRows(buyoutsStatement.all(scoped)),
+          deadCap: deadCap.readPool({ leagueId: scoped.leagueId,
+            teamId: scoped.teamId, baseSeasonId: scoped.seasonId }),
           futureConsiderations: freezeRows(
             futureConsiderationsStatement.all(scoped)
           ),

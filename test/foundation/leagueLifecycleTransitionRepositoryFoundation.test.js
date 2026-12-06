@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { describe, test } = require("node:test");
+const { seedDeadCapRolloverFlow } = require("../helpers/deadCapRolloverFlow");
 
 const {
   hashSeasonRolloverItem,
@@ -3919,6 +3920,7 @@ describe(
       nonzeroRolloverSchema(database);
       const fixture = nonzeroRolloverFixture();
       seedRolloverMatrixRows(database, fixture);
+      const deadCapRollover = seedDeadCapRolloverFlow({ database, fixture, IDS, uuid });
       const { context } =
         readFixtureContext(fixture);
       assert.ok(context);
@@ -4040,6 +4042,7 @@ describe(
         expectedSummary
       );
       const rollbackTables = [
+        "dead_cap_ledger",
         "leagues",
         "seasons",
         "entry_drafts",
@@ -4107,6 +4110,7 @@ describe(
           scheduledJob: null,
         })
       );
+      deadCapRollover.assertRolledOver();
       assert.deepEqual(
         receipt.summary,
         expectedSummary

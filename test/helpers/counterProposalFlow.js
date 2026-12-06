@@ -77,20 +77,18 @@ async function runCounterProposalFlow(t, { createRuntime, IDS, NOW_MS, authentic
     assert.equal(accepted.data.proposal.storageStatus, "completed");
     assert.deepEqual(db.pragma("foreign_key_check"), []);
   });
-  await scenario("keeps Future Considerations and retained salary in the reversed offer", async ({ input, path }) => {
+  await scenario("keeps pooled dead cap and retained salary in the reversed offer", async ({ input, path }) => {
     const holdings = sourceState(db);
     const result = await request(path, input);
     assert.equal(result.status, 201, JSON.stringify(result));
     const assets = result.data.proposal.assets;
-    assert(assets.some(asset => asset.type === "future_consideration_instruction" && asset.sourceTeamId === IDS.teamB));
+    assert(assets.some(asset => asset.type === "dead_cap" && asset.snapshot.annualAmountCents === 75 && asset.sourceTeamId === IDS.teamB));
     assert(assets.some(asset => asset.type === "requested_retention" && asset.snapshot.retainedAavCents === 400 && asset.sourceTeamId === IDS.teamA));
     assert.equal(sourceState(db), holdings);
     const accepted = await request(`/${result.data.proposal.id}/accept`, {}, IDS.manager);
-    assert.equal(accepted.data.code, "TRADE_AWAITING_COMMISSIONER_APPROVAL");
-    assert.equal(sourceState(db), holdings);
-    const approved = await request(`/${result.data.proposal.id}/approve`, {}, IDS.commissioner);
-    assert.equal(approved.status, 200, JSON.stringify(approved));
-    assert.equal(approved.data.proposal.storageStatus, "completed");
+    assert.equal(accepted.status, 200, JSON.stringify(accepted));
+    assert.equal(accepted.data.code, "TRADE_ACCEPTED");
+    assert.equal(accepted.data.proposal.storageStatus, "completed");
   }, creationInput());
   for (const user of [IDS.manager, IDS.commissioner, IDS.platformAdministrator]) {
     await scenario(`only the receiving manager can counter (${user})`, async ({ input, path }) => {
@@ -123,8 +121,8 @@ async function runCounterProposalFlow(t, { createRuntime, IDS, NOW_MS, authentic
     assert.equal((await request(path, input)).status, 409);
     assert.equal(bytes.equals(db.serialize()), true);
   });
-  await scenario("an offer awaiting commissioner approval cannot be countered", async ({ input, path, tradeId }) => {
-    assert.equal((await request(`/${tradeId}/accept`, {})).data.code, "TRADE_AWAITING_COMMISSIONER_APPROVAL");
+  await scenario("an accepted and completed offer cannot be countered", async ({ input, path, tradeId }) => {
+    assert.equal((await request(`/${tradeId}/accept`, {})).data.code, "TRADE_ACCEPTED");
     const bytes = db.serialize();
     assert.equal((await request(path, input)).status, 409);
     assert.equal(bytes.equals(db.serialize()), true);

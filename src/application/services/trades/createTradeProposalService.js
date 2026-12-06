@@ -1,5 +1,6 @@
 const {
   boundedIdempotencyKey,
+  publicTradeAssetSnapshot,
   createTradeAssetCommands,
   validateTradeProposalCreationInput,
 } = require("../../../domain/trades/tradeAssetPolicy");
@@ -63,7 +64,7 @@ function projectResult(result) {
                 ? "future_consideration_instruction"
                 : asset.asset_type,
             sequence: asset.sequence,
-            snapshot: asset.proposal_snapshot,
+            snapshot: publicTradeAssetSnapshot(asset.proposal_snapshot),
           })
         )
       ),

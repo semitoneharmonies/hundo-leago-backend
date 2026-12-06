@@ -42,7 +42,7 @@ async function runThreeTeamTradeFlow(t, { createRuntime, IDS, NOW_MS, authentica
   }
   function input() { return { proposingTeamId: IDS.teamA, participants: [
     { teamId: IDS.teamA, assets: [{ type: 'contract', contractId: IDS.contract, destinationTeamId: IDS.teamB }, { type: 'requested_retention', contractId: IDS.contract, retainedAavCents: 400, destinationTeamId: IDS.teamB }, { type: 'prospect_right', playerId: IDS.prospectPlayer, destinationTeamId: teamC }] },
-    { teamId: IDS.teamB, assets: [{ type: 'buyout_obligation', buyoutObligationId: IDS.buyout, destinationTeamId: teamC }] },
+    { teamId: IDS.teamB, assets: [{ type: 'dead_cap', annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason, destinationTeamId: teamC }] },
     { teamId: teamC, assets: [{ type: 'draft_pick', draftPickId: IDS.draftPick, destinationTeamId: IDS.teamA }] },
   ] }; }
   async function scenario(name, run) {
@@ -176,7 +176,8 @@ async function runThreeTeamTradeFlow(t, { createRuntime, IDS, NOW_MS, authentica
     assert.equal(db.prepare('SELECT current_team_id FROM contracts WHERE id = ?').get(IDS.contract).current_team_id, IDS.teamB);
     assert.equal(db.prepare('SELECT team_id FROM player_ownerships WHERE player_id = ?').get(IDS.prospectPlayer).team_id, teamC);
     assert.equal(db.prepare('SELECT current_owner_team_id FROM draft_picks WHERE id = ?').get(IDS.draftPick).current_owner_team_id, IDS.teamA);
-    assert.equal(db.prepare('SELECT responsible_team_id FROM buyout_obligations WHERE id = ?').get(IDS.buyout).responsible_team_id, teamC);
+    assert.equal(db.prepare('SELECT responsible_team_id FROM buyout_obligations WHERE id = ?').get(IDS.buyout).responsible_team_id, IDS.teamB, 'Original buyout provenance is unchanged');
+    assert.equal(db.prepare('SELECT SUM(amount_cents) n FROM dead_cap_ledger WHERE trade_id = ? AND source_team_id = ? AND destination_team_id = ?').get(id, IDS.teamB, teamC).n, 75);
     assert.equal(runtime.lateLockBatches.at(-1).teams.length, 3);
     const committed = db.serialize();
     assert.equal((await request(`/${id}/accept`, {}, receivers[1], 'final-accept')).status, 200);
@@ -215,17 +216,13 @@ async function runThreeTeamTradeFlow(t, { createRuntime, IDS, NOW_MS, authentica
     assert.equal((await request(`/${id}/counter`, counter, managerC)).status, 201);
     assert.equal(db.prepare('SELECT status FROM trades WHERE id = ?').get(id).status, 'declined');
   });
-  await scenario('Future Considerations require both teams then commissioner approval', async () => {
+  await scenario('Future Considerations are rejected before any three-team proposal is stored', async () => {
     const body = input(); body.participants[1].assets.push({ type: 'future_consideration', futureConsiderationId: IDS.futureConsideration, destinationTeamId: teamC });
     for (const side of body.participants) side.assets.push({ type: 'future_consideration_instruction', description: 'Same legal description', destinationTeamId: body.participants.find(p => p.teamId !== side.teamId).teamId });
-    const before = sourceState(db), id = await create(body);
-    assert.equal((await request(`/${id}/accept`, {}, managerC)).data.proposal.storageStatus, 'proposed');
-    assert.equal((await request(`/${id}/approve`, {}, IDS.commissioner)).status, 409);
-    const accepted = await request(`/${id}/accept`, {}, IDS.receivingManager);
-    assert.equal(accepted.status, 200, JSON.stringify(accepted)); assert.equal(accepted.data.proposal.storageStatus, 'awaiting_commissioner_approval');
-    assert.equal(sourceState(db), before);
-    const approved = await request(`/${id}/approve`, {}, IDS.commissioner);
-    assert.equal(approved.status, 200, JSON.stringify(approved)); assert.equal(approved.data.proposal.storageStatus, 'completed');
+    const before = db.serialize(), rejected = await request('', body);
+    assert.equal(rejected.status, 409);
+    assert.equal(rejected.error.code, 'TRADE_FUTURE_CONSIDERATIONS_DISABLED');
+    assert.equal(before.equals(db.serialize()), true);
   });
   await scenario('final acceptance failure rolls back all transfers and the final consent', async () => {
     const id = await create(); await request(`/${id}/accept`, {}, IDS.receivingManager);
@@ -304,14 +301,13 @@ async function runThreeTeamTradeFlow(t, { createRuntime, IDS, NOW_MS, authentica
     assert.equal(db.prepare('SELECT current_team_id FROM contracts WHERE id = ?').get(IDS.contract).current_team_id, IDS.teamA);
     assert.equal(runtime.lateLockBatches.at(-1).teams.length, 3);
   });
-  await scenario('maximum three-team package survives JSON transport and commissioner completion', async () => {
+  await scenario('maximum retired three-team package is rejected without writes', async () => {
     const body = input();
     for (const side of body.participants) side.assets = Array.from({ length: 100 }, (_, index) => ({ type: 'future_consideration_instruction', description: String(index).padStart(3, '0') + '界'.repeat(497), destinationTeamId: body.participants.find(other => other.teamId !== side.teamId).teamId }));
-    const id = await create(body);
-    assert.equal((await request(`/${id}/accept`, {}, IDS.receivingManager)).status, 200);
-    assert.equal((await request(`/${id}/accept`, {}, managerC)).status, 200);
-    const result = await request(`/${id}/approve`, {}, IDS.commissioner);
-    assert.equal(result.status, 200, JSON.stringify(result)); assert.equal(result.data.transfers.length, 300);
+    const before = db.serialize(), result = await request('', body);
+    assert.equal(result.status, 409, JSON.stringify(result));
+    assert.equal(result.error.code, 'TRADE_FUTURE_CONSIDERATIONS_DISABLED');
+    assert.equal(before.equals(db.serialize()), true);
   });
   await scenario('the additive migration preserves all pre-existing records', async () => {
     db.exec('DROP TABLE trade_participants');
@@ -333,13 +329,13 @@ async function runThreeTeamTradeFlow(t, { createRuntime, IDS, NOW_MS, authentica
     assert.equal(db.prepare('SELECT COUNT(*) n FROM trade_participants').get().n, 0);
     assert.equal(db.prepare("SELECT metadata_value FROM application_metadata WHERE metadata_key = 'data_model_version'").get().metadata_value, '64');
   });
-  await scenario('identically worded considerations from one team to two destinations are distinct', async () => {
+  await scenario('retired considerations cannot bypass removal with multiple destinations', async () => {
     const body = input();
     for (const destinationTeamId of [IDS.teamB, teamC]) body.participants[0].assets.push({ type: 'future_consideration_instruction', description: 'Conditional pick', destinationTeamId });
-    const id = await create(body);
-    assert.equal((await request(`/${id}/accept`, {}, IDS.receivingManager)).status, 200);
-    assert.equal((await request(`/${id}/accept`, {}, managerC)).status, 200);
-    assert.equal((await request(`/${id}/approve`, {}, IDS.commissioner)).status, 200);
+    const before = db.serialize(), result = await request('', body);
+    assert.equal(result.status, 409);
+    assert.equal(result.error.code, 'TRADE_FUTURE_CONSIDERATIONS_DISABLED');
+    assert.equal(before.equals(db.serialize()), true);
   });
 }
 module.exports = { runThreeTeamTradeFlow };

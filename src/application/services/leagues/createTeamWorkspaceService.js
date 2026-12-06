@@ -304,22 +304,9 @@ function safeWorkspace(record, nowMs, canManage) {
           })
         )
       ),
-      buyouts: Object.freeze(
-        record.buyouts.map((row) =>
-          Object.freeze({
-            id: row.id,
-            label: `${row.player_name} · $${(row.penalty_cents / 100).toFixed(2)} penalty · ${row.remaining_years}y`,
-            playerName: row.player_name,
-            annualPenaltyCents: row.penalty_cents,
-            remainingYears: row.remaining_years,
-          })
-        )
-      ),
-      futureConsiderations: Object.freeze(
-        record.futureConsiderations.map((row) =>
-          Object.freeze({ id: row.id, label: row.description })
-        )
-      ),
+      buyouts: Object.freeze([]),
+      futureConsiderations: Object.freeze([]),
+      deadCap: record.deadCap,
     }),
   });
 }

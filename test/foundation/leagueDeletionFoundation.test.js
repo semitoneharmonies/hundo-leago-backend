@@ -8,6 +8,7 @@ const { migrateDatabase, discoverMigrations, applyMigrations } = require("../../
 const { seedFixture } = require("../../src/operations/release/createReleaseQaFixture");
 const { createSqliteRepositoryContext } = require("../../src/infrastructure/persistence/sqlite/createSqliteRepositoryContext");
 const { createSqliteLeagueDeletionRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteLeagueDeletionRepository");
+const { createSqliteDeadCapRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteDeadCapRepository");
 const { createSqliteSecurityAuditRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteSecurityAuditRepository");
 const { createSqliteUserRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteUserRepository");
 const { createSqlitePlatformRoleRepository } = require("../../src/infrastructure/persistence/sqlite/SqlitePlatformRoleRepository");
@@ -76,6 +77,32 @@ function triggers(db) {
 
 test("preview is read-only; populated deletion preserves every unrelated row and all schema guards", (t) => {
   const r = setup(t);
+  // Populate immutable movement history in every league, including leagues
+  // outside the deletion target, without rewriting the original obligations.
+  const deadCap = createSqliteDeadCapRepository({ database: r.db });
+  r.db.transaction(() => {
+    for (const league of r.db.prepare("SELECT id,current_season_id FROM leagues").all()) {
+      const source = r.db.prepare("SELECT responsible_team_id FROM buyout_obligations WHERE league_id=? AND status='active' LIMIT 1").get(league.id);
+      const destination = r.db.prepare("SELECT id FROM teams WHERE league_id=? AND id<>? ORDER BY id LIMIT 1").get(league.id, source.responsible_team_id);
+      const snapshot = deadCap.plan({ leagueId: league.id, teamId: source.responsible_team_id,
+        baseSeasonId: league.current_season_id, annualAmountCents: 25, termYears: 1 });
+      const tradeId = crypto.randomUUID(), assetId = crypto.randomUUID();
+      r.db.prepare(`INSERT INTO trades(id,league_id,season_id,proposing_team_id,receiving_team_id,
+        proposing_user_id,status,created_at_ms,expires_at_ms,updated_at_ms)
+        VALUES(?,?,?,?,?,?,'proposed',1,10000,1)`).run(tradeId, league.id, league.current_season_id,
+        source.responsible_team_id, destination.id, r.authenticated.user.id);
+      r.db.prepare(`INSERT INTO trade_assets(id,league_id,trade_id,direction,source_team_id,destination_team_id,
+        asset_type,dead_cap_annual_amount_cents,dead_cap_term_years,dead_cap_base_season_id,
+        proposal_snapshot_json,asset_model_version,sequence,created_at_ms)
+        VALUES(?,?,?,'proposing_to_receiving',?,?,'dead_cap',25,1,?,?,2,1,1)`)
+        .run(assetId, league.id, tradeId, source.responsible_team_id, destination.id,
+          league.current_season_id, JSON.stringify(snapshot));
+      deadCap.transfer({ leagueId: league.id, tradeId, assetId, sourceTeamId: source.responsible_team_id,
+        destinationTeamId: destination.id, snapshot, nowMs: 2 });
+    }
+  }).immediate();
+  assert.ok(r.db.prepare("SELECT COUNT(*) count FROM dead_cap_ledger WHERE league_id<>?").get(r.leagueId).count > 0);
+  assert.throws(() => r.db.prepare("DELETE FROM dead_cap_ledger WHERE league_id=?").run(r.leagueId), /dead cap transfer history is immutable/);
   // The new reset archives and immutable receipts must follow only their own
   // league during deletion, including when another league also has an archive.
   for (const season of r.db.prepare("SELECT league_id,id FROM seasons GROUP BY league_id").all()) {

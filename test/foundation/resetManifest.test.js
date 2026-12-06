@@ -193,6 +193,7 @@ describe("M2-07 explicit Season 1 reset manifest", () => {
     assert.deepEqual(
       RESET_V1_POST_RESET_TABLE_POLICY,
       [
+        { tableName: "dead_cap_ledger", introducedByMigrationId: 98, treatment: "require_empty" },
         ...["mr_boni_runs", "mr_boni_bests", "mr_boni_guest_runs", "mr_boni_guest_bests"].map(tableName => ({ tableName, introducedByMigrationId: 96, treatment: "require_empty" })),
         ...["tip_jar_runs", "tip_jar_bests"].map(tableName => ({ tableName, introducedByMigrationId: 94, treatment: "require_empty" })),
         ...["tip_jar_guest_runs", "tip_jar_guest_bests"].map(tableName => ({ tableName, introducedByMigrationId: 95, treatment: "require_empty" })),
@@ -522,9 +523,9 @@ describe("M2-07 explicit Season 1 reset manifest", () => {
         },
       ]
     );
-    assert.equal(RESET_V1_POST_RESET_TABLE_POLICY.length, 103);
-    assert.equal(classifiedTables.length, 185);
-    assert.equal(new Set(classifiedTables).size, 185);
+    assert.equal(RESET_V1_POST_RESET_TABLE_POLICY.length, 104);
+    assert.equal(classifiedTables.length, 186);
+    assert.equal(new Set(classifiedTables).size, 186);
     assert.deepEqual(
       [...classifiedTables].sort(),
       [...catalogTables].sort()

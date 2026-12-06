@@ -84,11 +84,11 @@ function createSqliteCapReadRepository({ database } = {}) {
         buyout.player_id,
         buyout_year.penalty_cents AS amount_cents
       FROM buyout_obligations AS buyout
-      INNER JOIN buyout_years AS buyout_year
+      INNER JOIN effective_buyout_year_balances AS buyout_year
         ON buyout_year.league_id = buyout.league_id
         AND buyout_year.buyout_obligation_id = buyout.id
       WHERE buyout.league_id = @leagueId
-        AND buyout.responsible_team_id = @teamId
+        AND buyout_year.responsible_team_id = @teamId
         AND buyout.status = 'active'
         AND buyout_year.season_id = @seasonId
         AND buyout_year.status = 'current'

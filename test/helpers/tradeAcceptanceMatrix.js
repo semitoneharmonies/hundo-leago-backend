@@ -89,7 +89,7 @@ async function runTradeAcceptanceMatrix(t, helpers) {
       const buyout = clone("buyout_obligations", IDS.buyout, { contract_id: contractId, player_id: playerId, originating_team_id: teamId,
         responsible_team_id: teamId, buyout_transaction_id: id() });
       clone("buyout_years", IDS.buyoutYear, { buyout_obligation_id: buyout.id });
-      return { ...expected, buyout, assets: [{ type: "buyout_obligation", buyoutObligationId: buyout.id }] };
+      return { ...expected, buyout, assets: [{ type: "dead_cap", annualAmountCents: 75, termYears: 1, baseSeasonId: IDS.currentSeason }] };
     }
     const prospect = kind.includes("prospect");
     const elc = kind === "signed_prospect" || kind === "active_elc";
@@ -131,6 +131,14 @@ async function runTradeAcceptanceMatrix(t, helpers) {
         const buyoutYears = db.prepare("SELECT * FROM buyout_years ORDER BY id").all();
         const input = { proposingTeamId: IDS.teamA, receivingTeamId: IDS.teamB,
           proposingAssets: left.flatMap(a => a.assets), receivingAssets: right.flatMap(a => a.assets) };
+        if (holdings.some(holding => holding.assets.some(asset => asset.type.startsWith("future_consideration")))) {
+          const before = db.serialize();
+          const response = await fetch(base, { method: "POST", headers: { "content-type": "application/json", "x-test-user": IDS.manager, "idempotency-key": `retired-${next++}` }, body: JSON.stringify(input) });
+          assert.equal(response.status, 409);
+          assert.equal((await response.json()).error.code, "TRADE_FUTURE_CONSIDERATIONS_DISABLED");
+          assert.equal(before.equals(db.serialize()), true, "Retired assets must be rejected without any writes");
+          return;
+        }
         const proposed = await request("", IDS.manager, input, `create-${next++}`, 201);
         const tradeId = proposed.proposal.id;
         const beforePreview = db.serialize();
@@ -181,7 +189,10 @@ async function runTradeAcceptanceMatrix(t, helpers) {
             assert.deepEqual(actual, { ...holding.contract, current_team_id: holding.destination, updated_at_ms: NOW_MS, version: 2 });
           }
           if (holding.pick) assert.deepEqual(row("draft_picks", holding.pick.id), { ...holding.pick, current_owner_team_id: holding.destination, updated_at_ms: NOW_MS, version: 2 });
-          if (holding.buyout) assert.deepEqual(row("buyout_obligations", holding.buyout.id), { ...holding.buyout, responsible_team_id: holding.destination, updated_at_ms: NOW_MS, version: 2 });
+          if (holding.buyout) {
+            assert.deepEqual(row("buyout_obligations", holding.buyout.id), holding.buyout, "Pooled trades preserve original buyout provenance");
+            assert.equal(db.prepare("SELECT SUM(amount_cents) n FROM dead_cap_ledger WHERE trade_id = ? AND source_team_id = ? AND destination_team_id = ?").get(tradeId, holding.teamId, holding.destination).n, 75);
+          }
           if (holding.consideration) {
             const resolved = row("future_considerations", holding.consideration.id);
             const returnsToDebtor = holding.consideration.owing_team_id === holding.destination;

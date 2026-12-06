@@ -10,6 +10,7 @@ const TRADE_ASSET_TYPES = Object.freeze([
   "draft_pick",
   "retention_obligation",
   "buyout_obligation",
+  "dead_cap",
   "future_consideration",
   "future_consideration_instruction",
   "requested_retention",
@@ -32,6 +33,12 @@ const TRADE_ASSET_CODES = Object.freeze({
   staleOwnership: "TRADE_ASSET_STALE_OWNERSHIP",
   snapshotInvalid: "TRADE_ASSET_SNAPSHOT_INVALID",
   idempotencyConflict: "TRADE_ASSET_IDEMPOTENCY_CONFLICT",
+  deadCapInvalid: "TRADE_DEAD_CAP_INVALID",
+  deadCapStaleSeason: "TRADE_DEAD_CAP_STALE_SEASON",
+  deadCapInsufficient: "TRADE_DEAD_CAP_INSUFFICIENT",
+  deadCapDependency: "TRADE_DEAD_CAP_DEPENDENCY",
+  futureConsiderationsDisabled: "TRADE_FUTURE_CONSIDERATIONS_DISABLED",
+  legacyBuyoutDisabled: "TRADE_BUYOUT_REBUILD_REQUIRED",
 });
 
 class TradeAssetPolicyError extends Error {
@@ -154,6 +161,15 @@ function validateTradeAssetInput(input) {
       exactObject(input, ["type", "buyoutObligationId"]);
       asset.buyoutObligationId = stableId(input.buyoutObligationId);
       break;
+    case "dead_cap":
+      exactObject(input, ["type", "baseSeasonId", "annualAmountCents", "termYears"]);
+      if (!Number.isSafeInteger(input.annualAmountCents) || input.annualAmountCents <= 0 ||
+          input.annualAmountCents % 25 !== 0 || !Number.isSafeInteger(input.termYears) ||
+          input.termYears < 1) fail(TRADE_ASSET_CODES.deadCapInvalid);
+      asset.deadCapBaseSeasonId = stableId(input.baseSeasonId);
+      asset.deadCapAnnualAmountCents = input.annualAmountCents;
+      asset.deadCapTermYears = input.termYears;
+      break;
     case "future_consideration":
       exactObject(input, ["type", "futureConsiderationId"]);
       asset.futureConsiderationId = stableId(input.futureConsiderationId);
@@ -180,6 +196,7 @@ function validateTradeAssetInput(input) {
 }
 
 function assetIdentity(asset, sourceTeamId, destinationTeamId = "") {
+  if (asset.inputType === "dead_cap") return `dead_cap:${sourceTeamId}:${destinationTeamId}`;
   if (asset.contractId) return `contract:${asset.contractId}`;
   if (asset.playerId) return `player:${asset.playerId}`;
   if (asset.draftPickId) return `draft_pick:${asset.draftPickId}`;
@@ -247,8 +264,10 @@ function validateTradeProposalCreationInput(input) {
   ]) {
     for (const asset of assets) {
       const identity = assetIdentity(asset, sourceTeamId);
-      if (identities.has(identity)) fail(TRADE_ASSET_CODES.duplicate);
-      identities.add(identity);
+      if (asset.inputType !== "dead_cap") {
+        if (identities.has(identity)) fail(TRADE_ASSET_CODES.duplicate);
+        identities.add(identity);
+      }
     }
   }
   return Object.freeze({
@@ -277,8 +296,10 @@ function validateThreeTeamInput(input) {
       if (!teamIds.includes(destinationTeamId) || destinationTeamId === side.teamId) fail(TRADE_ASSET_CODES.conflict);
       const asset = validateTradeAssetInput(assetInput);
       const identity = assetIdentity(asset, side.teamId, destinationTeamId);
-      if (identities.has(identity)) fail(TRADE_ASSET_CODES.duplicate);
-      identities.add(identity);
+      if (asset.inputType !== "dead_cap") {
+        if (identities.has(identity)) fail(TRADE_ASSET_CODES.duplicate);
+        identities.add(identity);
+      }
       return Object.freeze({ ...asset, destinationTeamId });
     });
     if (!assets.some(asset => asset.inputType !== "requested_retention")) fail(TRADE_ASSET_CODES.minimumContributionRequired);
@@ -303,7 +324,25 @@ function assertNewTradeProposalAssetTypes(assets) {
   ) {
     fail(TRADE_ASSET_CODES.typeUnsupported);
   }
+  assertActiveTradeAssetTypes(assets);
   return true;
+}
+
+function assertActiveTradeAssetTypes(assets) {
+  if (assets.some(asset => ["future_consideration", "future_consideration_instruction"].includes(
+    asset?.inputType ?? asset?.assetType ?? asset?.asset_type))) fail(TRADE_ASSET_CODES.futureConsiderationsDisabled);
+  if (assets.some(asset => (asset?.inputType ?? asset?.assetType ?? asset?.asset_type) === "buyout_obligation")) {
+    fail(TRADE_ASSET_CODES.legacyBuyoutDisabled);
+  }
+  return true;
+}
+
+function publicTradeAssetSnapshot(snapshot) {
+  if (snapshot?.type !== "dead_cap") return snapshot;
+  const { schemaVersion, type, baseSeasonId, annualAmountCents, termYears, years } = snapshot;
+  return Object.freeze({ schemaVersion, type, baseSeasonId, annualAmountCents, termYears,
+    years: Object.freeze(years.map(({ seasonId, seasonLabel, seasonOrder, amountCents }) =>
+      Object.freeze({ seasonId, seasonLabel, seasonOrder, amountCents }))) });
 }
 
 function createTradeAssetCommands({
@@ -421,6 +460,7 @@ function validateTradeProposalCreationCommand(input) {
   const seenIds = new Set();
   const assets = input.assets.map((asset, index) => {
     exactObject(asset, [
+      ...(asset.inputType === "dead_cap" ? ["deadCapBaseSeasonId", "deadCapAnnualAmountCents", "deadCapTermYears"] : []),
       "id",
       "direction",
       "sourceTeamId",
@@ -494,10 +534,12 @@ module.exports = {
   TRADE_ASSET_CODES,
   TRADE_ASSET_TYPES,
   TradeAssetPolicyError,
+  assertActiveTradeAssetTypes,
   assertNewTradeProposalAssetTypes,
   assertSnapshot,
   boundedIdempotencyKey,
   createTradeAssetCommands,
+  publicTradeAssetSnapshot,
   validateTradeAssetInput,
   validateTradeProposalCreationCommand,
   validateTradeProposalCreationInput,
