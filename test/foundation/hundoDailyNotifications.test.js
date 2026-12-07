@@ -113,10 +113,10 @@ test("explicit Daily choices survive restart while a missing legacy master remai
 test("Daily and Leago inbox reads are owner-scoped and mark-all cannot cross sections", t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   db.transaction = operation => (...args) => { db.exec("BEGIN"); try { const result = operation(...args); db.exec("COMMIT"); return result; } catch (error) { db.exec("ROLLBACK"); throw error; } };
-  db.exec(`CREATE TABLE notifications(id TEXT PRIMARY KEY,user_id TEXT,league_id TEXT,event_type TEXT,message_data_json TEXT,related_feature TEXT,related_record_id TEXT,delivery_status TEXT,created_at_ms INTEGER,read_at_ms INTEGER,delivered_at_ms INTEGER,version INTEGER);
+  db.exec(`CREATE TABLE notifications(id TEXT PRIMARY KEY,user_id TEXT,league_id TEXT,event_type TEXT,message_data_json TEXT,related_feature TEXT,related_record_id TEXT,delivery_status TEXT,created_at_ms INTEGER,read_at_ms INTEGER,delivered_at_ms INTEGER,version INTEGER,dismissed_at_ms INTEGER);
     CREATE TABLE league_invitations(id TEXT,league_id TEXT,invited_user_id TEXT,status TEXT,expires_at_ms INTEGER); CREATE TABLE leagues(id TEXT,status TEXT);`);
   const ids = [1,2,3].map(n => `20000000-0000-4000-8000-00000000000${n}`);
-  const insert = db.prepare("INSERT INTO notifications VALUES(?,?,NULL,?,'{}',?,'r','delivered',1,NULL,1,1)");
+  const insert = db.prepare("INSERT INTO notifications VALUES(?,?,NULL,?,'{}',?,'r','delivered',1,NULL,1,1,NULL)");
   insert.run(ids[0], host.id, "daily_room_won", "daily"); insert.run(ids[1], host.id, "trade_received", "trades"); insert.run(ids[2], guest.id, "daily_room_won", "daily");
   const daily = createDailyNotificationInbox({ database: db, clock: () => 3 }); const leago = createSqliteNotificationRepository({ database: db });
   assert.deepEqual(daily.list({ actor: host }).notifications.map(n => n.id), [ids[0]]);

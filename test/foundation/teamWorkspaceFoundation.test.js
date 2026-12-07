@@ -173,6 +173,21 @@ test("authenticated team workspace projects current-season stats, cap, picks, as
     changesBeforeRead
   );
   assert.equal(workspace.code, "TEAM_WORKSPACE_FOUND");
+  assert.deepEqual(workspace.rosterLocks.map((lock) => lock.weekId), [
+    fixtureId("matchup-week:leagueA:prior"), fixtureId("matchup-week:leagueA:current"),
+  ]);
+  assert(workspace.rosterLocks.every((lock) => Number.isSafeInteger(lock.lockedAtMs)));
+  connection.database.prepare(`INSERT INTO matchup_roster_locks (
+    id, league_id, season_id, matchup_week_id, team_id, lock_type, legal,
+    legality_reason_code, locked_at_ms, baseline_snapshot_id, source_freshness_status, created_at_ms, version
+  ) VALUES (?, ?, ?, ?, ?, 'normal', 0, 'ROSTER_ILLEGAL', ?, NULL, 'unknown', ?, 1)`).run(
+    crypto.randomUUID(), leagueId, seasonId, fixtureId("matchup-week:leagueA:future:3"),
+    teamId, FIXTURE_NOW_MS, FIXTURE_NOW_MS
+  );
+  const beforeLockRead = connection.database.prepare("SELECT total_changes() AS total").get().total;
+  assert.deepEqual(service.read({ authenticated: {}, leagueId, teamId }).rosterLocks, workspace.rosterLocks,
+    "An unsuccessful lock attempt must not advance the roster schedule");
+  assert.equal(connection.database.prepare("SELECT total_changes() AS total").get().total, beforeLockRead);
   assert.equal(workspace.canManage, true);
   assert.equal(workspace.cap.activePlayerCents, 4050);
   assert.equal(workspace.cap.retainedSalaryCents, 75);

@@ -2,7 +2,8 @@
 const { requireActor, reject } = require("./dailyRoom");
 
 function createDailyNotificationInbox({ database, clock }) {
-  const scope = "user_id=? AND related_feature='daily'";
+  const ownedScope = "user_id=? AND related_feature='daily'";
+  const scope = ownedScope + " AND dismissed_at_ms IS NULL";
   return {
     list({ actor }) {
       requireActor(actor);
@@ -27,6 +28,28 @@ function createDailyNotificationInbox({ database, clock }) {
         const update = database.prepare(`UPDATE notifications SET read_at_ms=?,version=version+1 WHERE ${scope} AND id=? AND read_at_ms IS NULL`);
         return { changedCount: ids.reduce((count, id) => count + update.run(at, actor.id, id).changes, 0) };
       })();
+    },
+    delete({ actor, input }) {
+      requireActor(actor);
+      const keys = input && typeof input === "object" && !Array.isArray(input) ? Object.keys(input) : [];
+      const all = keys.length === 1 && keys[0] === "all" && input.all === true;
+      const ids = input?.ids;
+      if (!all && (keys.length !== 1 || keys[0] !== "ids" || !Array.isArray(ids) || !ids.length || ids.length > 200 ||
+        ids.some(id => typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) || new Set(ids).size !== ids.length)) {
+        reject(400, "DAILY_NOTIFICATION_IDS", "Choose the Daily notifications to delete.");
+      }
+      return database.transaction(() => {
+        const at = clock();
+        if (!Number.isSafeInteger(at) || at < 0) throw new TypeError("A safe notification timestamp is required.");
+        if (all) return { changedCount: database.prepare(`UPDATE notifications SET dismissed_at_ms=?,
+          read_at_ms=COALESCE(read_at_ms,?),version=version+1 WHERE ${scope}`).run(at, at, actor.id).changes, dismissedAtMs: at };
+        const get = database.prepare(`SELECT id,dismissed_at_ms FROM notifications WHERE ${ownedScope} AND id=?`);
+        const rows = ids.map(id => get.get(actor.id, id));
+        if (rows.some(row => !row)) reject(404, "DAILY_NOTIFICATION_MISSING", "Daily notification not found.");
+        const update = database.prepare(`UPDATE notifications SET dismissed_at_ms=?,read_at_ms=COALESCE(read_at_ms,?),
+          version=version+1 WHERE ${scope} AND id=?`);
+        return { changedCount: rows.reduce((count, row) => count + (row.dismissed_at_ms === null ? update.run(at, at, actor.id, row.id).changes : 0), 0), dismissedAtMs: at };
+      }).immediate();
     },
   };
 }

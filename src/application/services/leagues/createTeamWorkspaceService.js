@@ -208,6 +208,10 @@ function safeWorkspace(record, nowMs, canManage) {
     code: "TEAM_WORKSPACE_FOUND",
     canManage,
     orderVersion: record.orderVersion,
+    rosterLocks: Object.freeze((record.rosterLocks || []).map((lock) => Object.freeze({
+      weekId: lock.matchup_week_id,
+      lockedAtMs: lock.locked_at_ms,
+    }))),
     league: Object.freeze({ id: scope.league_id, name: scope.league_name }),
     season: Object.freeze({ id: scope.season_id, label: scope.season_label }),
     team: Object.freeze({

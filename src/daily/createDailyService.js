@@ -311,6 +311,11 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     },
     notifications: input => notificationInbox?.list(input) || { notifications: [], unreadCount: 0 },
     readNotifications: input => notificationInbox?.read(input) || { changedCount: 0 },
+    deleteNotifications: input => {
+      requireActor(input.actor);
+      if (!notificationInbox) fail(503, "DAILY_UNAVAILABLE", "Hundo Daily is temporarily unavailable. Try again shortly.");
+      return notificationInbox.delete(input);
+    },
     notificationSettings: ({ actor }) => { requireActor(actor); return existing()?.getNotificationSettings({ actor }) || { preferences: { ...DEFAULT_DAILY_PREFERENCES }, configured: false }; },
     updateNotificationSettings: input => { requireActor(input.actor); validateDailyPreferences(input.input); return writable().updateNotificationSettings(input); },
     lobby, create, bid, runMaintenance, orderPlayerPool: feed.orderPlayerPool,

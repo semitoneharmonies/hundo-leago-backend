@@ -45,7 +45,7 @@ function createActivityNotificationRouter({
     assertMethod(requestSecurity, method, "the request-security boundary");
   }
   assertMethod(leagueActivityService, "list", "a League Activity service");
-  for (const method of ["list", "markAllRead", "markBatchRead", "markRead"]) {
+  for (const method of ["list", "markAllRead", "markBatchRead", "markRead", "deleteNotification", "deleteAll"]) {
     assertMethod(notificationService, method, "a notification service");
   }
 
@@ -214,6 +214,18 @@ function createActivityNotificationRouter({
       }
     }
   );
+
+  for (const [path, method] of [
+    ["/api/v1/notifications/:notificationId/delete", "deleteNotification"],
+    ["/api/v1/notifications/delete-all", "deleteAll"],
+  ]) {
+    router.post(path, requestSecurity.authenticateUnsafe, requireEmptyBody, (request, response) => {
+      try { return success(request, response, notificationService[method]({
+        notificationId: request.params.notificationId,
+        authenticated: requestSecurity.getAuthenticatedSession(request),
+      })); } catch (caught) { return mapError(request, response, caught); }
+    });
+  }
 
   router.use((caught, request, response, next) => {
     if (response.headersSent) {

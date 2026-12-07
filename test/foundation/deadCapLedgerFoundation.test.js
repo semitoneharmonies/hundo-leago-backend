@@ -104,7 +104,7 @@ test("schema 97 upgrade preserves all existing records, indexes, triggers, and f
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('schema_migrations','application_metadata') ORDER BY name").all().map(row => row.name);
   const originals = Object.fromEntries(tables.map(name => [name, db.prepare(`SELECT * FROM ${name}`).all()]));
   const definitions = db.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name").all();
-  migrate(db);
+  migrate(db, migrations.filter(migration => migration.id <= 98));
   for (const table of tables) {
     const after = db.prepare(`SELECT * FROM ${table}`).all().map(row => {
       if (table === "trade_assets") {

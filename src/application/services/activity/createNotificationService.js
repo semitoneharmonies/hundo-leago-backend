@@ -62,6 +62,8 @@ function createNotificationService({
     "markAllRead",
     "markBatchRead",
     "markRead",
+    "dismiss",
+    "dismissAll",
   ]) {
     assertMethod(repository, method, "a notification repository");
   }
@@ -145,7 +147,21 @@ function createNotificationService({
     });
   }
 
-  return Object.freeze({ list, markAllRead, markBatchRead, markRead });
+  function deleteNotification({ notificationId, authenticated } = {}) {
+    const authority = user(authenticated);
+    const result = repository.dismiss({ notificationId: validateNotificationId(notificationId),
+      userId: authority.actorUserId, dismissedAtMs: safeNow(clock) });
+    if (!result) throw new ActivityPolicyError(ACTIVITY_CODES.notificationNotFound);
+    return Object.freeze({ code: "NOTIFICATION_DELETED", ...result });
+  }
+
+  function deleteAll({ authenticated } = {}) {
+    const authority = user(authenticated);
+    return Object.freeze({ code: "NOTIFICATIONS_DELETED", ...repository.dismissAll({
+      userId: authority.actorUserId, dismissedAtMs: safeNow(clock) }) });
+  }
+
+  return Object.freeze({ list, markAllRead, markBatchRead, markRead, deleteNotification, deleteAll });
 }
 
 module.exports = { createNotificationService };

@@ -1153,6 +1153,8 @@ const TARGET_ENDPOINTS = Object.freeze([
   ],
   ["POST", "/api/v1/notifications/read-batch", "activityNotification"],
   ["POST", "/api/v1/notifications/read-all", "activityNotification"],
+  ["POST", "/api/v1/notifications/:notificationId/delete", "activityNotification"],
+  ["POST", "/api/v1/notifications/delete-all", "activityNotification"],
   ["GET", "/api/v1/leagues/:leagueId/auctions", "auction"],
   [
     "GET",

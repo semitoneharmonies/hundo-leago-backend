@@ -977,6 +977,14 @@ describe("M5-09 activity and notification HTTP boundary", () => {
           calls.push({ method: "markAllRead", input });
           return { code: "NOTIFICATIONS_READ", changedCount: 0 };
         },
+        deleteNotification(input) {
+          calls.push({ method: "deleteNotification", input });
+          return { code: "NOTIFICATION_DELETED", changedCount: 1 };
+        },
+        deleteAll(input) {
+          calls.push({ method: "deleteAll", input });
+          return { code: "NOTIFICATIONS_DELETED", changedCount: 2 };
+        },
       },
     });
     const app = express();
@@ -1032,9 +1040,25 @@ describe("M5-09 activity and notification HTTP boundary", () => {
       body: JSON.stringify({ unexpected: true }),
     });
     assert.equal(invalidBody.status, 400);
+    for (const suffix of [`${uuid(401)}/delete`, "delete-all"]) {
+      const path = `${baseUrl}/api/v1/notifications/${suffix}`;
+      assert.equal((await fetch(path, {
+        method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+      })).status, 403);
+      assert.equal((await fetch(path, {
+        method: "POST", headers: { "content-type": "application/json", "x-csrf-token": "valid" },
+        body: JSON.stringify({ userId: USER_B }),
+      })).status, 400);
+      const removed = await fetch(path, {
+        method: "POST", headers: { "content-type": "application/json", "x-csrf-token": "valid" }, body: "{}",
+      });
+      assert.equal(removed.status, 200);
+      assert.equal((await removed.json()).data.code, suffix === "delete-all" ? "NOTIFICATIONS_DELETED" : "NOTIFICATION_DELETED");
+      assert.deepEqual(calls.at(-1).input.authenticated, authenticated(USER_A));
+    }
     assert.deepEqual(
       calls.map(({ method }) => method),
-      ["activity", "notifications", "markBatchRead", "markRead"]
+      ["activity", "notifications", "markBatchRead", "markRead", "deleteNotification", "deleteAll"]
     );
   });
 });

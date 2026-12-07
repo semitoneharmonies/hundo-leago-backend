@@ -8,6 +8,7 @@ const endpoints = [
   ["GET", base + "/history/:roomId", "historyRoom"],
   ["GET", base + "/notifications", "notifications"],
   ["POST", base + "/notifications/read", "readNotifications"],
+  ["POST", base + "/notifications/delete", "deleteNotifications"],
   ["GET", base + "/notification-settings", "notificationSettings"],
   ["POST", base + "/notification-settings", "updateNotificationSettings"],
   ["GET", base + "/rooms", "lobby"],

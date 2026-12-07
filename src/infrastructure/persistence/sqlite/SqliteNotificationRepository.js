@@ -74,6 +74,9 @@ function createSqliteNotificationRepository({ database } = {}) {
   let findOwnedStatement;
   let markReadStatement;
   let markAllReadStatement;
+  let findDismissibleStatement;
+  let dismissStatement;
+  let dismissAllStatement;
   try {
     const columns = `
       id, user_id, league_id, event_type, message_data_json,
@@ -81,6 +84,7 @@ function createSqliteNotificationRepository({ database } = {}) {
       created_at_ms, read_at_ms, delivered_at_ms, version
     `;
     const filters = `
+      AND dismissed_at_ms IS NULL
       AND (related_feature IS NULL OR related_feature <> 'daily')
       AND (@category = 'all' OR @category = CASE
         WHEN event_type LIKE '%trade%' THEN 'trade'
@@ -134,6 +138,7 @@ function createSqliteNotificationRepository({ database } = {}) {
       FROM notifications
       WHERE id = @notificationId AND user_id = @userId
         AND (related_feature IS NULL OR related_feature <> 'daily')
+        AND dismissed_at_ms IS NULL
       LIMIT 2
     `);
     markReadStatement = database.prepare(`
@@ -147,6 +152,24 @@ function createSqliteNotificationRepository({ database } = {}) {
       UPDATE notifications
       SET read_at_ms = @readAtMs, version = version + 1
       WHERE user_id = @userId AND read_at_ms IS NULL
+        AND (related_feature IS NULL OR related_feature <> 'daily')
+        AND dismissed_at_ms IS NULL
+    `);
+    findDismissibleStatement = database.prepare(`
+      SELECT id, dismissed_at_ms FROM notifications
+      WHERE id = @notificationId AND user_id = @userId
+        AND (related_feature IS NULL OR related_feature <> 'daily')
+    `);
+    dismissStatement = database.prepare(`
+      UPDATE notifications SET dismissed_at_ms = @dismissedAtMs,
+        read_at_ms = COALESCE(read_at_ms, @dismissedAtMs), version = version + 1
+      WHERE id = @notificationId AND user_id = @userId AND dismissed_at_ms IS NULL
+        AND (related_feature IS NULL OR related_feature <> 'daily')
+    `);
+    dismissAllStatement = database.prepare(`
+      UPDATE notifications SET dismissed_at_ms = @dismissedAtMs,
+        read_at_ms = COALESCE(read_at_ms, @dismissedAtMs), version = version + 1
+      WHERE user_id = @userId AND dismissed_at_ms IS NULL
         AND (related_feature IS NULL OR related_feature <> 'daily')
     `);
   } catch (error) {
@@ -191,7 +214,25 @@ function createSqliteNotificationRepository({ database } = {}) {
     }
   );
 
+  const dismissTransaction = database.transaction((parameters) => {
+    const before = findDismissibleStatement.get(parameters);
+    if (!before) return null;
+    const changedCount = before.dismissed_at_ms === null ? dismissStatement.run(parameters).changes : 0;
+    return Object.freeze({ notificationId: before.id, changedCount,
+      dismissedAtMs: before.dismissed_at_ms ?? parameters.dismissedAtMs });
+  });
+
   return Object.freeze({
+    dismiss({ notificationId, userId, dismissedAtMs } = {}) {
+      const parameters = { notificationId: stableId(notificationId), userId: stableId(userId), dismissedAtMs: safeTimestamp(dismissedAtMs) };
+      try { return dismissTransaction.immediate(parameters); }
+      catch (error) { throw mapRepositoryError(error, { operation: "dismissOwnedNotification", tableName: "notifications" }); }
+    },
+    dismissAll({ userId, dismissedAtMs } = {}) {
+      const parameters = { userId: stableId(userId), dismissedAtMs: safeTimestamp(dismissedAtMs) };
+      try { return Object.freeze({ changedCount: dismissAllStatement.run(parameters).changes, dismissedAtMs: parameters.dismissedAtMs }); }
+      catch (error) { throw mapRepositoryError(error, { operation: "dismissOwnedNotifications", tableName: "notifications" }); }
+    },
     listPage({ userId, limit, cursor, readStatus = "all", category = "all", pendingLeagueAccess = false, nowMs = 0 } = {}) {
       if (!["all", "auction", "trade", "draft", "league", "account"].includes(category) || typeof pendingLeagueAccess !== "boolean") {
         throw repositoryError(REPOSITORY_ERROR_CODES.argumentInvalid, "A valid notification category is required.");

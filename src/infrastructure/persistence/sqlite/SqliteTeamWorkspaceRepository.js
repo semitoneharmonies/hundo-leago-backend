@@ -54,8 +54,16 @@ function createSqliteTeamWorkspaceRepository({ database, expandedScoringEnabled 
   let insertOrderEntryStatement;
   let tradeBlockOwnershipStatement;
   let updateTradeBlockStatement;
+  let rosterLocksStatement;
 
   try {
+    rosterLocksStatement = database.prepare(`
+      SELECT matchup_week_id, locked_at_ms
+      FROM matchup_roster_locks
+      WHERE league_id = @leagueId AND season_id = @seasonId
+        AND team_id = @teamId AND legal = 1
+      ORDER BY locked_at_ms, matchup_week_id
+    `);
     scopeStatement = database.prepare(`
       SELECT
         league.id AS league_id,
@@ -499,6 +507,7 @@ function createSqliteTeamWorkspaceRepository({ database, expandedScoringEnabled 
         const scoringRule = createLeagueScoringRuleReader(database, nowMs)(leagueId);
         const record = {
           scope: freezeRow(scope),
+          rosterLocks: freezeRows(rosterLocksStatement.all(scoped)),
           cap: capRepository.calculate({
             leagueId: scoped.leagueId,
             seasonId: scoped.seasonId,
