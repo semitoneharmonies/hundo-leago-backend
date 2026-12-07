@@ -278,6 +278,9 @@ const { createSqlitePlayerCardRepository } = require('../infrastructure/persiste
 const {
   createLiveStatisticsService,
 } = require("../application/services/statistics/createLiveStatisticsService");
+const {
+  createBackgroundStatisticsPersistence,
+} = require("../infrastructure/persistence/sqlite/createBackgroundStatisticsPersistence");
 const { createStatisticsOperationsService } = require("../application/services/statistics/createStatisticsOperationsService");
 const { createStatisticsOperationsRouter } = require("../transport/http/createStatisticsOperationsRouter");
 const {
@@ -2079,6 +2082,7 @@ function createTargetServices({
   pushConfig = { enabled:false },
   pushAdapter,
   repositories,
+  statisticsPersistence = null,
   canCompleteAdministratorSetup,
   securityFoundations,
   currentSeason,
@@ -2289,7 +2293,9 @@ function createTargetServices({
     });
   const statistics = createLiveStatisticsService({
     expandedScoringEnabled,
-    repository: repositories.statistics,
+    repository: statisticsPersistence
+      ? { ...repositories.statistics, completeLiveRefresh: statisticsPersistence.completeLiveRefresh }
+      : repositories.statistics,
     provider: statisticsProvider,
     nhlSeasonKey: currentSeason.nhlSeasonKey,
     providerName: statisticsProviderName,
@@ -3511,6 +3517,7 @@ function createTargetRouters({
 function createTargetRuntime({
   dailyFeed,
   dailyBackgroundEnabled = false,
+  backgroundStatisticsPersistenceEnabled = false,
   pushConfig,
   pushAdapter,
   database,
@@ -3541,6 +3548,11 @@ function createTargetRuntime({
   nhlFetchImplementation,
   matchupProcessingLeagueIds = null,
 } = {}) {
+  if (typeof backgroundStatisticsPersistenceEnabled !== "boolean" ||
+      (backgroundStatisticsPersistenceEnabled &&
+        (securityFoundations?.config?.appEnv !== "staging" || nhlCompletedStatisticsEnabled !== true))) {
+    throw new TypeError("Background statistics persistence requires explicit staging completed-NHL enablement.");
+  }
   const migrations = discoverMigrations({ migrationsDirectory });
   const migrationState = assertMigrationCompatibility(database, migrations);
   assertRecoveryRuntimeAllowed(database);
@@ -3571,10 +3583,15 @@ function createTargetRuntime({
       getIo: () => targetApplication?.get("io"),
       getSocketReauthorizer: () => socketRooms?.reauthorize,
     });
+  const statisticsPersistence =
+    backgroundStatisticsPersistenceEnabled
+      ? createBackgroundStatisticsPersistence({ database, repository: repositories.statistics, logger: securityFoundations.logger })
+      : null;
   const services = createTargetServices({
     pushConfig,
     pushAdapter,
     repositories,
+    statisticsPersistence,
     canCompleteAdministratorSetup: firstAdministratorSetupPolicy?.allows,
     securityFoundations,
     currentSeason,

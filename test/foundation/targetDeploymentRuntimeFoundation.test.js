@@ -230,6 +230,48 @@ function deployedRuntimeInput(t, options) {
   return { config, persistentRoot: paths.persistentRoot, securityFoundations };
 }
 
+test("deployed background statistics persistence is selected only for identified staging completed NHL", async (t) => {
+  const paths = createDeployedDatabase(t);
+  t.after(() => fs.rmSync(paths.persistentRoot, { recursive: true, force: true }));
+  for (const scenario of [
+    { appEnv: "staging", completed: true, expected: true },
+    { appEnv: "staging", completed: false, expected: false },
+    { appEnv: "production", completed: true, expected: false },
+  ]) {
+    await t.test(`${scenario.appEnv} with completed NHL ${scenario.completed}`, () => {
+      const env = deployedEnvironment({
+        APP_ENV: scenario.appEnv,
+        DATABASE_PATH: paths.databasePath,
+        PERSISTENT_DATA_ROOT: paths.persistentRoot,
+        NHL_COMPLETED_STATISTICS_ENABLED: String(scenario.completed),
+        ...(scenario.appEnv === "production" ? {
+          PUBLIC_FRONTEND_ORIGIN: "https://hundoleago.com", FRONTEND_ORIGINS: "https://hundoleago.com",
+          EMAIL_DELIVERY_MODE: "send", EMAIL_FROM: "Hundo Leago <accounts@hundoleago.com>",
+          EMAIL_REPLY_TO: "support@hundoleago.com", RESEND_API_KEY: "re_target_runtime_fake_provider_key_0123456789",
+        } : {}),
+      });
+      const config = loadTargetRuntimeConfig({ env, backendRoot: ROOT });
+      const securityFoundations = createSecurityFoundations({ env, loadConfig: () => config.security,
+        now: () => Date.parse("2026-07-22T12:00:00.000Z"), loggerSink() {} });
+      const stop = new Error("Stop after observing validated deployed composition");
+      let composed = 0;
+      let connection;
+      assert.throws(() => openDeployedTargetRuntime({ config, securityFoundations,
+        openDatabaseFunction(options) { connection = openDatabase(options); return connection; },
+        createRuntimeFunction(options) {
+          composed += 1;
+          assert.equal(options.backgroundStatisticsPersistenceEnabled, scenario.expected);
+          assert.equal(options.nhlCompletedStatisticsEnabled, scenario.completed);
+          assert.equal(options.database.prepare("SELECT metadata_value FROM application_metadata WHERE metadata_key = ?").get(DATABASE_IDENTITY_KEYS.databaseId).metadata_value, config.databaseId);
+          throw stop;
+        },
+      }), error => error === stop);
+      assert.equal(composed, 1);
+      assert.equal(connection.database.open, false);
+    });
+  }
+});
+
 function backupEnvironment(persistentRoot, overrides = {}) {
   return { BACKUP_SCHEDULE_ENABLED: "true", BACKUP_LOCAL_DIR: path.join(persistentRoot, "backup-work"),
     BACKUP_OBJECT_ENDPOINT: "https://backup.invalid", BACKUP_OBJECT_REGION: "local-1", BACKUP_OBJECT_BUCKET: "runtime-backup-test",

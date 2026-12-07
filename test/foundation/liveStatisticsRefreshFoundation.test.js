@@ -520,6 +520,48 @@ async function captureRejection(callback) {
 }
 
 describe("FAD-05 live statistics refresh service", () => {
+  test("waits for asynchronous persistence before returning the committed refresh", async () => {
+    const fixture = createRepository();
+    let release;
+    const maintenance = new Promise(resolve => { release = resolve; });
+    let committed;
+    const committedSignal = new Promise(resolve => { committed = resolve; });
+    const repository = {
+      ...fixture.repository,
+      async completeLiveRefresh(command) {
+        const result = fixture.repository.completeLiveRefresh(command);
+        committed();
+        await maintenance;
+        return result;
+      },
+    };
+    let settled = false;
+    const result = service(repository, successfulProvider()).refresh().then(value => {
+      settled = true;
+      return value;
+    });
+    await committedSignal;
+    assert.equal(settled, false);
+    assert.equal(fixture.calls.completeLiveRefresh.length, 1);
+    release();
+    assert.equal((await result).status, "succeeded");
+    assert.equal(fixture.calls.rejectRefresh.length, 0);
+  });
+
+  test("records asynchronous persistence failure without changing the prior authoritative refresh", async () => {
+    const fixture = createRepository();
+    const failure = new Error("Persistence refused before committing");
+    const repository = {
+      ...fixture.repository,
+      async completeLiveRefresh() { throw failure; },
+    };
+    const error = await captureRejection(() => service(repository, successfulProvider()).refresh());
+    assert.equal(error.code, LIVE_STATISTICS_CODES.persistenceFailed);
+    assert.equal(fixture.calls.rejectRefresh.length, 1);
+    assert.equal(fixture.calls.rejectRefresh[0].errorCode, LIVE_STATISTICS_CODES.persistenceFailed);
+    assert.equal(fixture.getAuthoritativeRefreshId(), "previous-successful-refresh");
+  });
+
   test("requires the exact player-game requirement repository boundary", () => {
     const fixture = createRepository();
     const incompleteRepository = {

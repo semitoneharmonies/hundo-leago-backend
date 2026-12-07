@@ -10,12 +10,25 @@ function persistExpandedStatistics(database, command) {
     [expanded.totalsRows, "expanded_stat_totals", "player_stat_totals", "total_id", false],
     [expanded.playerGameRows, "expanded_player_game_stats", "player_game_stat_observations", "observation_id", true],
   ]) {
-    const source = database.prepare(`SELECT parent.id FROM ${parent} AS parent JOIN player_external_ids AS identity ON identity.player_id = parent.player_id WHERE parent.refresh_id = @refreshId AND identity.provider = @provider AND identity.external_value = @playerId ${game ? "AND parent.nhl_game_id = @nhlGameId" : ""} LIMIT 2`);
+    // Totals must start with the refresh's parent rows, avoiding a separate
+    // historical-total search for every identity. Keep future index choice open.
+    const source = database.prepare(`SELECT parent.id, identity.external_value AS playerId${game ? ", parent.nhl_game_id AS nhlGameId" : ""} FROM ${parent} AS parent ${game ? "JOIN" : "CROSS JOIN"} player_external_ids AS identity ON identity.player_id = parent.player_id WHERE parent.refresh_id = @refreshId AND identity.provider = @provider`);
     const insert = database.prepare(`INSERT INTO ${child} (${idColumn}, refresh_id, provider_player_id, stats_json, forward_fp_hundredths, defence_fp_hundredths${game ? ", games_played" : ""}) VALUES (?, ?, ?, ?, ?, ?${game ? ", ?" : ""})`);
+    const sourceKey = row => game ? JSON.stringify([row.playerId, row.nhlGameId]) : row.playerId;
+    const sourceIds = new Map(rows.map(row => [sourceKey(row), undefined]));
+    if (sourceIds.size > 0) {
+      for (const match of source.iterate({ refreshId: command.refreshId, provider: command.playerIdentityProvider })) {
+        const key = sourceKey(match);
+        if (sourceIds.has(key)) {
+          // Retain ambiguity even when more than two parent rows match.
+          sourceIds.set(key, sourceIds.get(key) === undefined ? match.id : null);
+        }
+      }
+    }
     for (const row of rows) {
-      const sources = source.all({ refreshId: command.refreshId, provider: command.playerIdentityProvider, playerId: row.playerId, ...(game ? { nhlGameId: row.nhlGameId } : {}) });
-      if (sources.length !== 1) throw new TypeError("Expanded statistics have no unique source row.");
-      insert.run(sources[0].id, command.refreshId, row.playerId, JSON.stringify(row.scoringStats), calculateExpandedScore(row.scoringStats, "F").fantasyPointsHundredths, calculateExpandedScore(row.scoringStats, "D").fantasyPointsHundredths, ...(game ? [row.gamesPlayed] : []));
+      const sourceId = sourceIds.get(sourceKey(row));
+      if (typeof sourceId !== "string") throw new TypeError("Expanded statistics have no unique source row.");
+      insert.run(sourceId, command.refreshId, row.playerId, JSON.stringify(row.scoringStats), calculateExpandedScore(row.scoringStats, "F").fantasyPointsHundredths, calculateExpandedScore(row.scoringStats, "D").fantasyPointsHundredths, ...(game ? [row.gamesPlayed] : []));
     }
   }
 }

@@ -337,7 +337,7 @@ function createLiveStatisticsService({
     }
 
     try {
-      const result = repository.completeLiveRefresh({
+      const result = await repository.completeLiveRefresh({
         refreshId,
         statSourceId: source.id,
         provider: sourceProviderName,

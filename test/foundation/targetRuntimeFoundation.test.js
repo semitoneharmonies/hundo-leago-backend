@@ -58,6 +58,7 @@ const {
 } = require(
   "../helpers/createResetMigrationReportFixture"
 );
+const { seasonScheduleResponse } = require("../helpers/nhlSeasonScheduleFixture");
 
 const ROOT_DIRECTORY = path.resolve(__dirname, "..", "..");
 const MIGRATIONS_DIRECTORY = path.join(
@@ -1762,8 +1763,9 @@ describe("M3-19 exact-schema target dependency composition", () => {
     let fetches = 0;
     const options = runtimeOptions(database, { nhlCompletedStatisticsEnabled: true, nhlFetchImplementation: async (url) => {
       fetches += 1;
-      assert.match(String(url), /api\.nhle\.com\/stats\/rest\/en\/game/);
-      return { ok: true, json: async () => ({ total: 1, data: [{ id: 2026020001, season: 20262027, gameType: 2, easternStartTime: "2026-10-10T19:00:00", homeTeamId: 13, visitingTeamId: 16, gameStateId: 1 }] }) };
+      const body = seasonScheduleResponse(new URL(url), [{ id: 2026020001, season: 20262027, gameType: 2, easternStartTime: "2026-10-10T19:00:00", homeTeamId: 13, visitingTeamId: 16, gameStateId: 1 }]);
+      assert.ok(body, `Unexpected completed NHL request: ${url}`);
+      return { ok: true, json: async () => body };
     } });
     const runtime = createTargetRuntime(options);
     const names = runtime.services.league.scheduledJobs.map(({ name }) => name);
@@ -1772,7 +1774,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     assert.equal(fetches, 0);
     const result = await runtime.services.league.statistics.refresh();
     assert.equal(result.playerCount, rows.length);
-    assert.equal(fetches, 1);
+    assert.equal(fetches, 4);
     const detail = runtime.repositories.players.findDetailById(uuid(20_000));
     assert.equal(detail.statistics_provider, "nhl-completed-games");
     assert.equal(detail.statistics_nhl_season_key, "20262027");
@@ -1780,6 +1782,56 @@ describe("M3-19 exact-schema target dependency composition", () => {
     assert.throws(() => createTargetRuntime({ ...options, matchupProcessingLeagueIds: [] }), /canonical league IDs/);
     assert.ok(createTargetRuntime({ ...options, matchupProcessingEnabled: true, matchupProcessingLeagueIds: [uuid(1)] }).services.league.scheduledJobs.some(({ name }) => name === "matchup_occurrences"));
     assert.throws(() => createTargetRuntime({ ...options, sportsDataIoLiveNhl: verifiedSportsDataIoLiveNhl() }), /one explicit NHL source/);
+  });
+  test("rejects invalid background statistics persistence options before database discovery", () => {
+    for (const options of [
+      { backgroundStatisticsPersistenceEnabled: "true" },
+      { backgroundStatisticsPersistenceEnabled: null },
+      { backgroundStatisticsPersistenceEnabled: 1 },
+      { backgroundStatisticsPersistenceEnabled: true, nhlCompletedStatisticsEnabled: false, securityFoundations: { config: { appEnv: "staging" } } },
+      { backgroundStatisticsPersistenceEnabled: true, nhlCompletedStatisticsEnabled: true, securityFoundations: { config: { appEnv: "production" } } },
+      { backgroundStatisticsPersistenceEnabled: true, nhlCompletedStatisticsEnabled: true, securityFoundations: { config: { appEnv: "local" } } },
+    ]) {
+      assert.throws(() => createTargetRuntime(options), /explicit staging completed-NHL enablement/);
+    }
+  });
+  test("explicit background statistics persistence completes a real worker checkpoint through the runtime factory", async (t) => {
+    const database = createDatabase(t);
+    const identity = database.prepare("INSERT INTO application_metadata(metadata_key, metadata_value, created_at_ms, updated_at_ms) VALUES (?, ?, 0, 0)");
+    identity.run("database_id", "target-checkpoint-synthetic");
+    identity.run("environment_id", "test:target-checkpoint");
+    identity.run("database_created_at", "2026-07-22T12:00:00.000Z");
+    const rows = seedLiveStatisticsCatalog(database);
+    const insert = database.prepare("INSERT INTO player_external_ids (id,player_id,provider,external_value,created_at_ms) VALUES (?,?,'nhl',?,1)");
+    rows.forEach((row, i) => insert.run(uuid(90_000 + i), uuid(20_000 + i), String(row.PlayerID)));
+    const events = [];
+    let fetches = 0;
+    const runtime = createTargetRuntime(runtimeOptions(database, {
+      backgroundStatisticsPersistenceEnabled: true,
+      nhlCompletedStatisticsEnabled: true,
+      securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => NOW_MS,
+        loggerSink(line) { events.push(JSON.parse(line)); } }),
+      nhlFetchImplementation: async url => {
+        fetches += 1;
+        const body = seasonScheduleResponse(new URL(url), [{ id: 2026020001, season: 20262027, gameType: 2, easternStartTime: "2026-10-10T19:00:00", homeTeamId: 13, visitingTeamId: 16, gameStateId: 1 }]);
+        assert.ok(body, `Unexpected completed NHL request: ${url}`);
+        return { ok: true, json: async () => body };
+      },
+    }));
+    t.after(() => runtime.close());
+    const result = await runtime.services.league.statistics.refresh();
+    assert.equal(result.playerCount, rows.length);
+    assert.equal(fetches, 4);
+    assert.equal(database.prepare("SELECT status FROM stat_refreshes WHERE id = ?").get(result.refreshId).status, "succeeded");
+    const completed = events.filter(event => event.event === "statistics.checkpoint.completed");
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].committedRefreshes, 1);
+    assert.equal(completed[0].autoCheckpointRestored, true);
+    assert.equal(events.some(event => event.event.startsWith("statistics.checkpoint.") && event.event !== "statistics.checkpoint.completed"), false);
+    assert.equal(database.pragma("wal_autocheckpoint", { simple: true }), 1000);
+    assert.equal(database.pragma("synchronous", { simple: true }), 2);
+    assert.equal(database.pragma("foreign_keys", { simple: true }), 1);
+    assert.deepEqual(database.pragma("foreign_key_check"), []);
   });
   test("constructs every repository, service, router, and socket boundary without writes or listening", (t) => {
     const database = createDatabase(t);

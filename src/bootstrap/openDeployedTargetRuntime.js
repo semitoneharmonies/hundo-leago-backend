@@ -442,6 +442,8 @@ function openDeployedTargetRuntime({
       sportsDataIoLiveNhl,
       sportsDataIoFetchImplementation,
       nhlCompletedStatisticsEnabled: config.nhlCompletedStatisticsEnabled === true,
+      backgroundStatisticsPersistenceEnabled:
+        config.appEnv === "staging" && config.nhlCompletedStatisticsEnabled === true,
       nhlLiveStatisticsEnabled: config.nhlLiveStatisticsEnabled === true,
       expandedScoringEnabled: config.expandedScoringEnabled === true,
       matchupProcessingEnabled: config.matchupProcessingEnabled === true,
