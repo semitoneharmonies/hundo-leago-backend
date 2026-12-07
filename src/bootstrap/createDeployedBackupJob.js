@@ -27,7 +27,10 @@ function createDeployedBackupJob({ database, config, logger, fetchImplementation
     endpoint: storage.endpoint, region: storage.region, bucket: storage.bucket,
     accessKeyId: storage.accessKeyId.value, secretAccessKey: storage.secretAccessKey.value,
     fetchImplementation: config.appEnv === "staging"
-      ? createStreamingBackupFetch({ fetchImplementation }) : fetchImplementation,
+      ? createStreamingBackupFetch({ fetchImplementation, maximumDownloadBytes: 1024 * 1024 }) : fetchImplementation,
+    // Artifact file methods own their bounded streams; the buffered wrapper
+    // remains solely for small manifests and occurrence receipts in staging.
+    ...(config.appEnv === "staging" ? { fileFetchImplementation: fetchImplementation || fetch } : {}),
     requestTimeoutMs: 60_000,
   }), clientOwnsDownloadedBuffers: config.appEnv === "staging" });
   const activeSeason = database.prepare("SELECT 1 FROM seasons WHERE status='active' LIMIT 1");

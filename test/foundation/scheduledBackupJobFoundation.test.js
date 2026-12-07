@@ -32,6 +32,20 @@ async function fixture(t) {
   }, runtimeConfig: { appEnv: "staging", persistentRoot: source.temporaryRoot, environmentId: FIXTURE_ENVIRONMENT_ID, databaseId: FIXTURE_DATABASE_ID } });
   const state = { now: Date.now(), objects: new Map(), calls: [], logs: [], timers: [], failManifestHead: false, onPut: null, onBeforePut: null };
   const objectStorage = createObjectStorageAdapter({ client: {
+    // This small in-memory fixture models the existing failure hooks. Real
+    // file transfer and >48 MiB streaming are exercised in separate suites.
+    async putFile(input) {
+      return this.putObject({ ...input, body: fs.readFileSync(input.filePath) });
+    },
+    async getObjectToFile(input) {
+      const { body } = await this.getObject(input);
+      assert.equal(body.length, input.expectedByteSize);
+      assert.equal(hash(body), input.expectedSha256);
+      fs.writeFileSync(input.filePath, body, { flag: "wx", mode: 0o600 });
+      const stat = fs.statSync(input.filePath, { bigint: true });
+      return { byteSize: body.length, sha256: hash(body), fileIdentity: Object.fromEntries(
+        ["dev", "ino", "size", "mtimeNs", "ctimeNs", "mode", "nlink"].map(field => [field, stat[field].toString()])) };
+    },
     async putObject(input) {
       assert.equal(input.visibility, "private");
       if (state.onBeforePut) await state.onBeforePut(input);

@@ -4,11 +4,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { pipeline } = require("node:stream/promises");
 const Database = require("better-sqlite3");
 const { createVerifiedBackupInWorker } = require("../../src/infrastructure/database/createVerifiedBackupInWorker");
 const { compressAndEncryptBackup, compressAndEncryptBackupFile,
-  decryptAndDecompressBackup, hashDecryptedBackup } = require("../../src/infrastructure/backups/backupArtifactCrypto");
-const { createEncryptedOffsiteBackup, MAX_STAGING_ARTIFACT_BYTES,
+  decryptAndDecompressBackup, hashDecryptedBackup, hashDecryptedBackupFile } = require("../../src/infrastructure/backups/backupArtifactCrypto");
+const { createEncryptedOffsiteBackup,
   calculateExternalManifestChecksum } = require("../../src/operations/backups/createEncryptedOffsiteBackup");
 const { restoreEncryptedBackupToCleanPath } = require("../../src/operations/backups/restoreEncryptedBackupToCleanPath");
 const { createScheduledBackupJob } = require("../../src/operations/backups/createScheduledBackupJob");
@@ -16,6 +17,11 @@ const { loadOccurrenceReceipt, occurrenceReceiptKey, receiptForManifest } = requ
 const { canonicalize } = require("../../src/infrastructure/migration/sourceInventory");
 
 const hash = value => crypto.createHash("sha256").update(value).digest("hex");
+async function fileHash(file) {
+  const digest = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) digest.update(chunk);
+  return digest.digest("hex");
+}
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hundo-backup-isolation-"));
   const databasePath = path.join(root, "source.sqlite3");
@@ -46,7 +52,18 @@ function fixture(t) {
       fs.writeFileSync(file(objectKey), body, { flag: ifAbsent ? "wx" : "w" });
     },
     async headPrivateObject({ objectKey }) {
-      const bytes = fs.readFileSync(file(objectKey)); return { byteSize: bytes.length, sha256: hash(bytes) };
+      return { byteSize: fs.statSync(file(objectKey)).size, sha256: await fileHash(file(objectKey)) };
+    },
+    async putPrivateFile({ objectKey, filePath, byteSize, sha256, signal }) {
+      assert.equal(fs.statSync(filePath).size, byteSize); assert.equal(await fileHash(filePath), sha256);
+      await pipeline(fs.createReadStream(filePath), fs.createWriteStream(file(objectKey), { flags: "wx" }), { signal });
+    },
+    async getPrivateObjectToFile({ objectKey, filePath, expectedByteSize, expectedSha256, signal }) {
+      assert.equal(fs.statSync(file(objectKey)).size, expectedByteSize);
+      assert.equal(await fileHash(file(objectKey)), expectedSha256);
+      await pipeline(fs.createReadStream(file(objectKey)), fs.createWriteStream(filePath, { flags: "wx", mode: 0o600 }), { signal });
+      const stat = fs.statSync(filePath, { bigint: true });
+      return { fileIdentity: Object.fromEntries(["dev", "ino", "size", "mtimeNs", "ctimeNs", "mode", "nlink"].map(field => [field, stat[field].toString()])) };
     },
     async getPrivateObject({ objectKey }) {
       try { return { body: fs.readFileSync(file(objectKey)) }; }
@@ -119,8 +136,15 @@ test("streaming ciphertext and authenticated digest match the existing crypto fo
   assert.deepEqual(ciphertext, old.ciphertext);
   assert.deepEqual(streamed.tag, old.tag);
   const decrypt = { ciphertext, key: options.key, aad: options.aad, iv: streamed.iv, tag: streamed.tag };
+  const fileDecrypt = { ...decrypt, ciphertextPath: encryptedPath, ownedDirectory: state.root,
+    expectedByteSize: ciphertext.length, expectedSha256: hash(ciphertext), maximumPlaintextBytes: plaintext.length };
   assert.deepEqual(await decryptAndDecompressBackup(decrypt), plaintext);
   assert.equal(await hashDecryptedBackup(decrypt), hash(plaintext));
+  assert.equal(await hashDecryptedBackupFile(fileDecrypt), hash(plaintext));
+  await assert.rejects(hashDecryptedBackupFile({ ...fileDecrypt, maximumPlaintextBytes: plaintext.length - 1 }), /capacity bound/);
+  await assert.rejects(hashDecryptedBackupFile({ ...fileDecrypt, tag: Buffer.alloc(16) }));
+  await assert.rejects(hashDecryptedBackupFile({ ...fileDecrypt, expectedSha256: "0".repeat(64) }));
+  await assert.rejects(hashDecryptedBackupFile({ ...fileDecrypt, signal: AbortSignal.abort() }));
   for (const wrong of [{ tag: Buffer.alloc(16) }, { aad: Buffer.from("wrong-identity") },
     { ciphertext: Buffer.concat([ciphertext.subarray(0, -1), Buffer.from([ciphertext.at(-1) ^ 1])]) }]) {
     await assert.rejects(hashDecryptedBackup({ ...decrypt, ...wrong }));
@@ -155,7 +179,7 @@ test("worker cancellation and verification failure clean only the operation work
 test("failed encrypted upload removes disposable copies and leaves source rows intact", async t => {
   const state = fixture(t);
   const objectStorage = { ...state.storage,
-    async putPrivateObject() { throw new Error("private-provider-detail"); } };
+    async putPrivateFile() { throw new Error("private-provider-detail"); } };
   await assert.rejects(createEncryptedOffsiteBackup({ ...state.options, objectStorage }), error => {
     assert.equal(error.code, "BACKUP_OFFSITE_OPERATION_FAILED");
     assert(!error.message.includes("private-provider-detail"));
@@ -174,25 +198,39 @@ test("isolated streaming execution cannot be enabled for production", async t =>
   assert.deepEqual(fs.readdirSync(state.objects), []);
 });
 
-test("an incompressible staging artifact over the memory ceiling stops before upload and cleans copies", async t => {
+test("an incompressible artifact over 48 MiB uploads, authenticates and resumes without full-artifact reads", async t => {
   const state = fixture(t);
   state.database.transaction(() => {
     const insert = state.database.prepare("INSERT INTO records(payload) VALUES(?)");
     for (let index = 0; index < 49; index++) insert.run(crypto.randomBytes(1024 * 1024));
   })();
   state.database.pragma("wal_checkpoint(TRUNCATE)");
-  await assert.rejects(createEncryptedOffsiteBackup(state.options), { code: "BACKUP_ARTIFACT_TOO_LARGE" });
+  const { job } = scheduled(state); t.after(() => job.close());
+  const originalRead = fs.readFileSync;
+  fs.readFileSync = function(file, ...args) {
+    if (String(file).endsWith(".enc")) throw new Error("Whole encrypted artifact reads are forbidden");
+    return originalRead.call(this, file, ...args);
+  };
+  try {
+    assert.equal((await job.run()).status, "succeeded");
+    const objects = fs.readdirSync(state.objects);
+    assert(objects.some(name => fs.statSync(path.join(state.objects, name)).size > 48 * 1024 * 1024));
+    assert.equal((await job.run()).status, "succeeded", "same receipt must authenticate on resume");
+    assert.deepEqual(fs.readdirSync(state.objects), objects, "resume must not upload another artifact");
+  } finally { fs.readFileSync = originalRead; }
   assert.deepEqual(fs.readdirSync(state.config.localDirectory), []);
-  assert.deepEqual(fs.readdirSync(state.objects), []);
+  assert.equal(fs.readdirSync(state.objects).length, 3);
   assert.equal(state.database.prepare("SELECT COUNT(*) n FROM records").get().n, 81);
 });
 
-function scheduled(state, { loseLease = false } = {}) {
+function scheduled(state, { loseLease = false, loseLeaseAfterDownload = false } = {}) {
   const claim = { cadence: "daily", runId: crypto.randomUUID(), backupId: crypto.randomUUID(),
     occurrenceKey: "daily:1", supersedesBackupId: null };
   const counters = { renewals: 0, completed: 0, failed: 0 };
+  let downloaded = false;
   const repository = { claim: () => ({ status: "claimed", claim }),
     renew: () => {
+      if (loseLeaseAfterDownload && downloaded) throw new Error("Lease was replaced after readback");
       if (loseLease && ++counters.renewals >= 4) throw new Error("Lease was replaced");
       if (!loseLease) counters.renewals++;
       return claim;
@@ -201,7 +239,9 @@ function scheduled(state, { loseLease = false } = {}) {
     fail: () => { counters.failed++; },
   };
   const job = createScheduledBackupJob({ databasePath: state.databasePath, config: state.config,
-    objectStorage: state.storage, repository, backendBuildId: "isolation-build", cadence: () => "daily",
+    objectStorage: { ...state.storage, async getPrivateObjectToFile(input) {
+      const result = await state.storage.getPrivateObjectToFile(input); downloaded = true; return result;
+    } }, repository, backendBuildId: "isolation-build", cadence: () => "daily",
     logger: { error() {}, info() {} }, setIntervalFunction: callback => setInterval(callback, 5) });
   return { job, counters, claim };
 }
@@ -228,25 +268,72 @@ test("lease loss cancels isolated work before publication and preserves source r
   assert.equal(state.database.prepare("SELECT COUNT(*) n FROM records").get().n, 32);
 });
 
-test("oversized resumed manifest is rejected before any encrypted object download", async t => {
+test("resumed manifest size mismatch is rejected before any encrypted object download", async t => {
   const state = fixture(t), { job, claim } = scheduled(state);
   t.after(() => job.close());
   assert.equal((await job.run()).status, "succeeded");
   const receiptKey = occurrenceReceiptKey({ config: state.config, claim });
   const receipt = JSON.parse((await state.storage.getPrivateObject({ objectKey: receiptKey })).body);
   const manifest = JSON.parse((await state.storage.getPrivateObject({ objectKey: receipt.manifestObjectKey })).body);
-  manifest.encryptedSize = MAX_STAGING_ARTIFACT_BYTES + 1;
+  manifest.encryptedSize += 1;
   manifest.manifestChecksum = calculateExternalManifestChecksum(manifest);
   const alteredReceipt = receiptForManifest({ manifest, config: state.config, claim });
   for (const [key, value] of [[manifest.manifestObjectKey, manifest], [receiptKey, alteredReceipt]]) {
     await state.storage.putPrivateObject({ objectKey: key, body: Buffer.from(`${canonicalize(value)}\n`) });
   }
   let artifactDownloads = 0;
-  const storage = { ...state.storage, async getPrivateObject(input) {
-    if (input.objectKey === manifest.storageObjectKey) artifactDownloads++;
-    return state.storage.getPrivateObject(input);
+  const storage = { ...state.storage, async getPrivateObjectToFile(input) {
+    artifactDownloads++;
+    return state.storage.getPrivateObjectToFile(input);
   } };
   await assert.rejects(loadOccurrenceReceipt({ config: state.config, claim, objectStorage: storage }),
-    { code: "BACKUP_ARTIFACT_TOO_LARGE" });
+    { code: "BACKUP_OCCURRENCE_RECEIPT_INVALID" });
   assert.equal(artifactDownloads, 0);
+});
+
+test("resumed downloads preserve the current snapshot disk reserve and reject gzip expansion beyond trusted capacity", async t => {
+  const state = fixture(t), { job, claim } = scheduled(state); t.after(() => job.close());
+  assert.equal((await job.run()).status, "succeeded");
+  let downloads = 0;
+  const storage = { ...state.storage, async getPrivateObjectToFile(input) {
+    downloads++; return state.storage.getPrivateObjectToFile(input);
+  } };
+  const reserve = 128n * 1024n * 1024n;
+  await assert.rejects(loadOccurrenceReceipt({ config: state.config, claim, objectStorage: storage,
+    diskReserveBytes: () => reserve,
+    fsModule: { ...fs, statfsSync: () => ({ bavail: reserve, bsize: 1n, blocks: 1024n * 1024n * 1024n }) } }),
+  { code: "BACKUP_DISK_SPACE_INSUFFICIENT" });
+  assert.equal(downloads, 0);
+  await assert.rejects(loadOccurrenceReceipt({ config: state.config, claim, objectStorage: storage,
+    fsModule: { ...fs, statfsSync: () => ({ bavail: 1024n * 1024n * 1024n, bsize: 1n, blocks: 1024n }) } }), /capacity bound/);
+  assert.equal(downloads, 1);
+  assert.deepEqual(fs.readdirSync(state.config.localDirectory), []);
+});
+
+test("receipt cleanup preserves a substituted file after transfer rejection", async t => {
+  const state = fixture(t), { job, claim } = scheduled(state); t.after(() => job.close());
+  assert.equal((await job.run()).status, "succeeded");
+  let foreignPath;
+  const failure = new Error("Transfer detected a substituted file");
+  const storage = { ...state.storage, async getPrivateObjectToFile({ filePath }) {
+    foreignPath = filePath;
+    fs.writeFileSync(filePath, "foreign-substitution", { flag: "wx" });
+    throw failure;
+  } };
+  await assert.rejects(loadOccurrenceReceipt({ config: state.config, claim, objectStorage: storage }), error => {
+    assert.equal(error, failure); assert.equal(error.cleanupErrorCode, "BACKUP_CLEANUP_FAILED"); return true;
+  });
+  assert.equal(fs.readFileSync(foreignPath, "utf8"), "foreign-substitution");
+  assert.equal(state.database.prepare("SELECT COUNT(*) n FROM records").get().n, 32);
+});
+
+test("lease loss after download fails without catalog completion or unproven file deletion", async t => {
+  const state = fixture(t), { job, counters } = scheduled(state, { loseLeaseAfterDownload: true });
+  t.after(() => job.close());
+  assert.equal((await job.run()).status, "failed");
+  assert.equal(counters.completed, 0); assert.equal(counters.failed, 1);
+  const directories = fs.readdirSync(state.config.localDirectory);
+  assert.equal(directories.length, 1); assert(directories[0].startsWith("receipt-"));
+  assert.deepEqual(fs.readdirSync(path.join(state.config.localDirectory, directories[0])), ["artifact.enc"]);
+  assert.equal(state.database.prepare("SELECT COUNT(*) n FROM records").get().n, 32);
 });

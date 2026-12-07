@@ -17,7 +17,6 @@ const {
 } = require("../../infrastructure/migration/sourceInventory");
 
 const FORMAT_VERSION = 2;
-const MAX_STAGING_ARTIFACT_BYTES = 48 * 1024 * 1024;
 const RETENTION_CLASSES = Object.freeze([
   "hourly",
   "daily",
@@ -48,12 +47,6 @@ function fail(code, message, cause) {
 
 function hashBuffer(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
-}
-
-function assertStagingArtifactSize(byteSize) {
-  if (!Number.isSafeInteger(byteSize) || byteSize < 1 || byteSize > MAX_STAGING_ARTIFACT_BYTES) {
-    fail("BACKUP_ARTIFACT_TOO_LARGE", "The staging encrypted backup exceeds its safe memory limit.");
-  }
 }
 
 function migrationChecksumSetId(migrations) {
@@ -170,6 +163,9 @@ async function createEncryptedOffsiteBackup({
   ) {
     fail("BACKUP_INPUT_INVALID", "Approved backup operation input is required.");
   }
+  if (executionMode === "isolated-streaming" && typeof objectStorage.putPrivateFile !== "function") {
+    fail("BACKUP_INPUT_INVALID", "Staging backup artifacts require file streaming.");
+  }
   const backupId = createId();
   if (!UUID_PATTERN.test(backupId)) {
     fail("BACKUP_INPUT_INVALID", "A stable backup identifier is required.");
@@ -214,9 +210,13 @@ async function createEncryptedOffsiteBackup({
   const storageObjectKey = `${config.objectStorage.prefix}${baseName}.sqlite3.gz.enc`;
   const manifestObjectKey = `${config.objectStorage.prefix}${baseName}.manifest.json`;
   let ownsWorkDirectory = false;
+  let workIdentity;
+  let operationError;
   try {
-    fs.mkdirSync(workDirectory, { recursive: false });
+    fs.mkdirSync(workDirectory, { recursive: false,
+      ...(executionMode === "isolated-streaming" ? { mode: 0o700 } : {}) });
     ownsWorkDirectory = true;
+    workIdentity = fs.lstatSync(workDirectory);
     const snapshotOptions = {
       databasePath,
       outputDirectory: verifiedDirectory,
@@ -259,33 +259,32 @@ async function createEncryptedOffsiteBackup({
       ...(scheduleEvidence ? { scheduledOccurrence: scheduleEvidence } : {}),
     };
     const aad = buildBackupAad(aadManifest);
-    let encrypted;
+    let encrypted, encryptedSize, encryptedArtifactSha256;
     if (executionMode === "isolated-streaming") {
       const encryptedPath = path.join(workDirectory, "encrypted.sqlite3.gz.enc");
-      const metadata = await compressAndEncryptBackupFile({ plaintextPath, encryptedPath,
+      encrypted = await compressAndEncryptBackupFile({ plaintextPath, encryptedPath,
         key: config.encryption.key.value, aad, randomBytes, signal });
       signal?.throwIfAborted();
-      assertStagingArtifactSize(metadata.compressedSize);
-      encrypted = { ...metadata, ciphertext: fs.readFileSync(encryptedPath) };
+      encryptedSize = encrypted.compressedSize;
+      encryptedArtifactSha256 = encrypted.encryptedSha256;
+      await objectStorage.putPrivateFile({ objectKey: storageObjectKey, filePath: encryptedPath,
+        ownedDirectory: workDirectory, byteSize: encryptedSize, sha256: encryptedArtifactSha256,
+        contentType: "application/octet-stream", metadata: { sha256: encryptedArtifactSha256,
+          "key-version": config.encryption.keyVersion }, ifAbsent: false, signal });
     } else {
       encrypted = await compressAndEncryptBackup({ plaintext: fs.readFileSync(plaintextPath),
         key: config.encryption.key.value, aad, randomBytes });
+      encryptedSize = encrypted.ciphertext.length;
+      encryptedArtifactSha256 = hashBuffer(encrypted.ciphertext);
+      await objectStorage.putPrivateObject({ objectKey: storageObjectKey, body: encrypted.ciphertext,
+        contentType: "application/octet-stream", metadata: { sha256: encryptedArtifactSha256,
+          "key-version": config.encryption.keyVersion } });
     }
-    const encryptedArtifactSha256 = hashBuffer(encrypted.ciphertext);
-    await objectStorage.putPrivateObject({
-      objectKey: storageObjectKey,
-      body: encrypted.ciphertext,
-      contentType: "application/octet-stream",
-      metadata: {
-        sha256: encryptedArtifactSha256,
-        "key-version": config.encryption.keyVersion,
-      },
-    });
     const remote = await objectStorage.headPrivateObject({
       objectKey: storageObjectKey,
     });
     if (
-      remote?.byteSize !== encrypted.ciphertext.length ||
+      remote?.byteSize !== encryptedSize ||
       remote?.sha256 !== encryptedArtifactSha256
     ) {
       fail(
@@ -302,7 +301,7 @@ async function createEncryptedOffsiteBackup({
       sourceDatabaseSize: fs.statSync(databasePath).size,
       plainBackupSha256: verified.plaintextSha256,
       compressedSize: encrypted.compressedSize,
-      encryptedSize: encrypted.ciphertext.length,
+      encryptedSize,
       encryptedArtifactSha256,
       encryptionIv: encrypted.iv.toString("base64url"),
       encryptionTag: encrypted.tag.toString("base64url"),
@@ -352,15 +351,23 @@ async function createEncryptedOffsiteBackup({
       status: "verified",
     });
   } catch (error) {
-    if (error instanceof EncryptedBackupError) throw error;
-    fail(
+    operationError = error instanceof EncryptedBackupError ? error : new EncryptedBackupError(
       "BACKUP_OFFSITE_OPERATION_FAILED",
       "The encrypted offsite backup failed safely.",
-      error
+      { cause: error }
     );
+    throw operationError;
   } finally {
     if (ownsWorkDirectory) {
-      fs.rmSync(workDirectory, { recursive: true, force: true });
+      try {
+        const current = fs.lstatSync(workDirectory);
+        if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== workIdentity.dev ||
+            current.ino !== workIdentity.ino) throw new Error("Backup workspace identity changed.");
+        fs.rmSync(workDirectory, { recursive: true, force: true });
+      } catch (error) {
+        if (!operationError) fail("BACKUP_CLEANUP_FAILED", "The owned backup workspace could not be removed safely.", error);
+        operationError.cleanupErrorCode = "BACKUP_CLEANUP_FAILED";
+      }
     }
   }
 }
@@ -368,10 +375,8 @@ async function createEncryptedOffsiteBackup({
 module.exports = {
   EncryptedBackupError,
   FORMAT_VERSION,
-  MAX_STAGING_ARTIFACT_BYTES,
   RETENTION_CLASSES,
   buildBackupAad,
-  assertStagingArtifactSize,
   calculateExternalManifestChecksum,
   createEncryptedOffsiteBackup,
   hashBuffer,

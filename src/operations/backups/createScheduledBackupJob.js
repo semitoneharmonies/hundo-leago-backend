@@ -8,13 +8,18 @@ const { occurrenceReceiptKey, loadOccurrenceReceipt, publishOccurrenceReceipt, c
 const INTERVAL_MS = 60_000;
 const MINIMUM_FREE_MARGIN = 64n * 1024n * 1024n;
 
-function assertBackupDiskSpace({ databasePath, persistentRoot, fsModule = fs }) {
+function backupDiskReserveBytes({ databasePath, fsModule = fs }) {
   const size = fsModule.statSync(databasePath, { bigint: true }).size;
   let walSize = 0n;
   try { walSize = fsModule.statSync(`${databasePath}-wal`, { bigint: true }).size; }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+  return 4n * (size + walSize) + MINIMUM_FREE_MARGIN;
+}
+
+function assertBackupDiskSpace({ databasePath, persistentRoot, fsModule = fs }) {
+  const reserve = backupDiskReserveBytes({ databasePath, fsModule });
   const { bavail, bsize } = fsModule.statfsSync(persistentRoot, { bigint: true });
-  if (bavail * bsize < 4n * (size + walSize) + MINIMUM_FREE_MARGIN) {
+  if (bavail * bsize < reserve) {
     const error = new Error("There is insufficient free space for a safe backup.");
     error.code = "BACKUP_DISK_SPACE_INSUFFICIENT";
     throw error;
@@ -32,7 +37,8 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
       typeof setIntervalFunction !== "function" || typeof clearIntervalFunction !== "function" ||
       typeof logger?.error !== "function" || typeof logger?.info !== "function" ||
       ["claim", "complete", "fail", "renew"].some((name) => typeof repository?.[name] !== "function") ||
-      ["putPrivateObject", "headPrivateObject", "getPrivateObject"].some((name) => typeof objectStorage?.[name] !== "function")) {
+      ["putPrivateObject", "headPrivateObject", "getPrivateObject"].some((name) => typeof objectStorage?.[name] !== "function") ||
+      (config.appEnv === "staging" && ["putPrivateFile", "getPrivateObjectToFile"].some(name => typeof objectStorage?.[name] !== "function"))) {
     throw new TypeError("scheduled backups require a configured, controlled runtime");
   }
   let timer = null;
@@ -62,13 +68,17 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
       heartbeat?.unref?.();
       // Every external boundary rechecks ownership. Attempts retain distinct
       // artifacts; only the immutable occurrence winner enters the catalog.
-      const guardedStorage = Object.fromEntries(["putPrivateObject", "headPrivateObject", "getPrivateObject"].map((method) => [method, async (input) => {
+      const methods = ["putPrivateObject", "headPrivateObject", "getPrivateObject",
+        ...(config.appEnv === "staging" ? ["putPrivateFile", "getPrivateObjectToFile"] : [])];
+      const guardedStorage = Object.fromEntries(methods.map((method) => [method, async (input) => {
         renew();
-        const result = await objectStorage[method](input);
+        const result = await objectStorage[method]({ ...input, signal: backupAbort.signal });
         renew();
         return result;
       }]));
-      const resumed = await loadOccurrenceReceipt({ config, claim, objectStorage: guardedStorage, signal: backupAbort.signal });
+      const receiptOptions = { config, claim, objectStorage: guardedStorage, signal: backupAbort.signal, fsModule,
+        diskReserveBytes: () => backupDiskReserveBytes({ databasePath, fsModule }) };
+      const resumed = await loadOccurrenceReceipt(receiptOptions);
       if (resumed) {
         const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(resumed) });
         logger.info("scheduled_backup.verified", { backupId: completion.backupId });
@@ -94,7 +104,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
           canonicalize(manifest.scheduledOccurrence) !== canonicalize({ ...scheduledOccurrence, completionReceiptRequired: true })) {
         throw new Error("Scheduled backup manifest does not match its occurrence");
       }
-      const qualified = await publishOccurrenceReceipt({ manifest, config, claim, objectStorage: guardedStorage, signal: backupAbort.signal });
+      const qualified = await publishOccurrenceReceipt({ ...receiptOptions, manifest });
       const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(qualified) });
       logger.info("scheduled_backup.verified", { backupId: completion.backupId });
       return completion;
@@ -102,9 +112,10 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
       if (claim) {
         try { repository.fail({ claim, nowMs: nowMs() }); } catch { /* An expired owner cannot change the replacement attempt. */ }
       }
-      const code = ["BACKUP_DISK_SPACE_INSUFFICIENT", "BACKUP_ARTIFACT_TOO_LARGE"].includes(error?.code)
+      const code = ["BACKUP_DISK_SPACE_INSUFFICIENT"].includes(error?.code)
         ? error.code : "SCHEDULED_BACKUP_FAILED";
-      logger.error("scheduled_backup.failed", { code });
+      logger.error("scheduled_backup.failed", { code,
+        ...(error?.cleanupErrorCode === "BACKUP_CLEANUP_FAILED" ? { cleanupErrorCode: "BACKUP_CLEANUP_FAILED" } : {}) });
       return Object.freeze({ status: "failed", code });
     } finally { if (heartbeat !== null) clearIntervalFunction(heartbeat); }
   }

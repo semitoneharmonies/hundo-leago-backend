@@ -1,4 +1,5 @@
 const crypto = require("node:crypto");
+const { preparePrivateUpload, downloadPrivateFile } = require("./privateBackupFileTransfer");
 
 function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -32,6 +33,7 @@ function createS3CompatibleClient({
   accessKeyId,
   secretAccessKey,
   fetchImplementation = fetch,
+  fileFetchImplementation = fetchImplementation,
   now = () => new Date(),
   requestTimeoutMs = null,
 } = {}) {
@@ -52,20 +54,21 @@ function createS3CompatibleClient({
     accessKeyId.trim() === "" ||
     typeof secretAccessKey !== "string" ||
     secretAccessKey.trim() === "" ||
-    typeof fetchImplementation !== "function" ||
+    typeof fetchImplementation !== "function" || typeof fileFetchImplementation !== "function" ||
     typeof now !== "function" ||
     (requestTimeoutMs !== null && (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 300_000))
   ) {
     throw new TypeError("S3 client requires complete private configuration");
   }
 
-  async function request({ method, key, body = Buffer.alloc(0), contentType, metadata = {}, ifNoneMatch = null }) {
+  async function request({ method, key, body = Buffer.alloc(0), contentType, metadata = {}, ifNoneMatch = null,
+    fileUpload = null, fileTransfer = false, signal = undefined }) {
     if (!Buffer.isBuffer(body)) {
       throw new TypeError("S3 client requires a buffer payload");
     }
     const timestamp = amzTime(now());
     const date = timestamp.slice(0, 8);
-    const payloadHash = sha256(body);
+    const payloadHash = fileUpload ? fileUpload.sha256 : sha256(body);
     const canonicalUri = canonicalObjectPath(bucket, key);
     const headers = {
       "accept-encoding": "identity",
@@ -74,6 +77,7 @@ function createS3CompatibleClient({
       "x-amz-date": timestamp,
     };
     if (contentType) headers["content-type"] = contentType;
+    if (fileUpload) headers["content-length"] = String(fileUpload.byteSize);
     if (ifNoneMatch !== null) headers["if-none-match"] = ifNoneMatch;
     for (const [name, value] of Object.entries(metadata).sort(([a], [b]) => a.localeCompare(b))) {
       if (!/^[a-z0-9-]{1,64}$/.test(name) || typeof value !== "string") {
@@ -109,23 +113,53 @@ function createS3CompatibleClient({
     headers.authorization =
       `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, ` +
       `SignedHeaders=${signedHeaders}, Signature=${signature}`;
-    const response = await fetchImplementation(`${endpoint}${canonicalUri}`, {
+    const timeout = requestTimeoutMs === null ? null : AbortSignal.timeout(requestTimeoutMs);
+    const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal || timeout;
+    requestSignal?.throwIfAborted();
+    const response = await (fileTransfer ? fileFetchImplementation : fetchImplementation)(`${endpoint}${canonicalUri}`, {
       method,
       headers,
-      body: method === "PUT" ? body : undefined,
+      body: method === "PUT" ? (fileUpload ? fileUpload.body(requestSignal) : body) : undefined,
       redirect: "error",
-      ...(requestTimeoutMs === null ? {} : { signal: AbortSignal.timeout(requestTimeoutMs) }),
+      ...(fileUpload ? { duplex: "half" } : {}),
+      ...(requestSignal ? { signal: requestSignal } : {}),
     });
     if (!response?.ok) {
+      if (fileTransfer) { try { await response?.body?.cancel(); } catch { /* Preserve provider status. */ } }
       const error = new Error("The private object-storage request failed.");
       error.code = "BACKUP_OBJECT_STORAGE_FAILED";
       error.status = response?.status || null;
       throw error;
     }
-    return response;
+    return fileTransfer ? { response, signal: requestSignal } : response;
   }
 
   return Object.freeze({
+    async putFile({ key, filePath, ownedDirectory, byteSize, sha256: expectedSha256,
+      contentType, metadata, visibility, ifNoneMatch = null, signal } = {}) {
+      if (visibility !== "private" || (ifNoneMatch !== null && ifNoneMatch !== "*")) {
+        throw new TypeError("S3 file backups require private conditional creation semantics");
+      }
+      const upload = await preparePrivateUpload({ filePath, ownedDirectory, byteSize, sha256: expectedSha256, signal });
+      let primary = null, response = null;
+      try {
+        const result = await request({ method: "PUT", key, contentType, metadata, ifNoneMatch,
+          fileUpload: upload, fileTransfer: true, signal });
+        response = result.response;
+        await upload.assertComplete();
+        return Object.freeze({ stored: true, byteSize, sha256: expectedSha256 });
+      } catch (error) { primary = error; throw error; }
+      finally {
+        let cleanupError = null;
+        try { await response?.body?.cancel(); } catch (error) { cleanupError = error; }
+        try { await upload.close(); } catch (error) { cleanupError ||= error; }
+        if (cleanupError) { if (primary) primary.cleanupErrorCode = "BACKUP_FILE_CLOSE_FAILED"; else throw cleanupError; }
+      }
+    },
+    async getObjectToFile({ key, filePath, ownedDirectory, expectedByteSize, expectedSha256, signal } = {}) {
+      return downloadPrivateFile({ filePath, ownedDirectory, expectedByteSize, expectedSha256, signal,
+        request: () => request({ method: "GET", key, fileTransfer: true, signal }) });
+    },
     async putObject({ key, body, contentType, metadata, visibility, ifNoneMatch = null } = {}) {
       if (visibility !== "private") {
         throw new TypeError("S3 backup objects must remain private");

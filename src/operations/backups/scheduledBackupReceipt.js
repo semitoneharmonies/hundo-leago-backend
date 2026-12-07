@@ -1,8 +1,10 @@
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
 const { canonicalize } = require("../../infrastructure/migration/sourceInventory");
 const { readManifest } = require("./restoreEncryptedBackupToCleanPath");
-const { buildBackupAad, assertStagingArtifactSize } = require("./createEncryptedOffsiteBackup");
-const { decryptAndDecompressBackup, hashDecryptedBackup } = require("../../infrastructure/backups/backupArtifactCrypto");
+const { buildBackupAad } = require("./createEncryptedOffsiteBackup");
+const { decryptAndDecompressBackup, hashDecryptedBackupFile } = require("../../infrastructure/backups/backupArtifactCrypto");
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -58,7 +60,71 @@ function receiptForManifest({ manifest, config, claim }) {
   return Object.freeze({ ...body, receiptChecksum: checksum(body) });
 }
 
-async function loadOccurrenceReceipt({ config, claim, objectStorage, signal }) {
+async function verifyStagingArtifact({ manifest, config, objectStorage, aad, signal,
+  fsModule = fs, diskReserveBytes = () => 64n * 1024n * 1024n }) {
+  if (typeof objectStorage.getPrivateObjectToFile !== "function") invalid();
+  const root = fsModule.realpathSync(config.persistentRoot);
+  fsModule.mkdirSync(config.localDirectory, { recursive: true });
+  const parent = fsModule.realpathSync(config.localDirectory);
+  const relative = path.relative(root, parent);
+  if (parent !== path.resolve(config.localDirectory) || !relative || relative.startsWith(`..${path.sep}`) ||
+      relative === ".." || path.isAbsolute(relative)) invalid();
+  const { bavail, bsize, blocks } = fsModule.statfsSync(root, { bigint: true });
+  const capacity = blocks * bsize, reserve = diskReserveBytes();
+  if (typeof reserve !== "bigint" || reserve < 64n * 1024n * 1024n ||
+      capacity < 1n || capacity > BigInt(Number.MAX_SAFE_INTEGER) || bsize < 1n || bavail < 0n) invalid();
+  // The source DB may have grown since snapshot creation. Keep the current
+  // snapshot reserve free in addition to the exact encrypted download size.
+  if (bavail * bsize < BigInt(manifest.encryptedSize) + reserve) {
+    const error = new Error("There is insufficient free space for backup readback.");
+    error.code = "BACKUP_DISK_SPACE_INSUFFICIENT";
+    throw error;
+  }
+  signal?.throwIfAborted();
+  const directory = fsModule.mkdtempSync(path.join(parent, "receipt-"));
+  fsModule.chmodSync(directory, 0o700);
+  const identity = fsModule.lstatSync(directory);
+  const encryptedPath = path.join(directory, "artifact.enc");
+  let primaryError;
+  let downloaded;
+  try {
+    downloaded = await objectStorage.getPrivateObjectToFile({ objectKey: manifest.storageObjectKey,
+      filePath: encryptedPath, ownedDirectory: directory, expectedByteSize: manifest.encryptedSize,
+      expectedSha256: manifest.encryptedArtifactSha256, signal });
+    if (!downloaded?.fileIdentity || ["dev", "ino", "size", "mtimeNs", "ctimeNs", "mode", "nlink"]
+      .some(field => !/^[0-9]+$/.test(downloaded.fileIdentity[field] || ""))) invalid();
+    const digest = await hashDecryptedBackupFile({ ciphertextPath: encryptedPath, ownedDirectory: directory,
+      expectedByteSize: manifest.encryptedSize, expectedSha256: manifest.encryptedArtifactSha256,
+      expectedFileIdentity: downloaded?.fileIdentity,
+      // Capacity is trusted local metadata, not the unkeyed sourceDatabaseSize
+      // field (which also excludes live WAL pages). No plaintext is written.
+      maximumPlaintextBytes: Number(capacity), key: config.encryption.key.value, aad,
+      iv: Buffer.from(manifest.encryptionIv, "base64url"), tag: Buffer.from(manifest.encryptionTag, "base64url"), signal });
+    if (digest !== manifest.plainBackupSha256) invalid();
+  } catch (error) { primaryError = error; throw error; }
+  finally {
+    try {
+      const current = fsModule.lstatSync(directory);
+      if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) invalid();
+      const names = fsModule.readdirSync(directory);
+      if (names.some(name => name !== "artifact.enc")) invalid();
+      if (names.length) {
+        const file = fsModule.lstatSync(encryptedPath, { bigint: true });
+        // A failed transfer owns its own cleanup. Never delete a replacement
+        // it deliberately left behind, or a file substituted after success.
+        if (!downloaded?.fileIdentity || !file.isFile() || file.isSymbolicLink() || file.nlink !== 1n ||
+            ["dev", "ino", "size", "mtimeNs", "ctimeNs", "mode", "nlink"].some(field => file[field].toString() !== downloaded.fileIdentity[field])) invalid();
+        fsModule.unlinkSync(encryptedPath);
+      }
+      fsModule.rmdirSync(directory);
+    } catch (error) {
+      if (primaryError) primaryError.cleanupErrorCode = "BACKUP_CLEANUP_FAILED";
+      else { error.code = "BACKUP_CLEANUP_FAILED"; throw error; }
+    }
+  }
+}
+
+async function loadOccurrenceReceipt({ config, claim, objectStorage, signal, fsModule = fs, diskReserveBytes }) {
   const key = occurrenceReceiptKey({ config, claim });
   let remote;
   try { remote = await objectStorage.getPrivateObject({ objectKey: key }); }
@@ -82,34 +148,33 @@ async function loadOccurrenceReceipt({ config, claim, objectStorage, signal }) {
   if (!Buffer.isBuffer(manifestObject.body) || manifestObject.body.length > 1024 * 1024) invalid();
   const manifest = readManifest(manifestObject.body);
   if (canonicalize(receiptForManifest({ manifest, config, claim })) !== canonicalize(receipt)) invalid();
-  if (config.appEnv === "staging") assertStagingArtifactSize(manifest.encryptedSize);
   const artifact = await objectStorage.headPrivateObject({ objectKey: manifest.storageObjectKey });
   if (artifact?.byteSize !== manifest.encryptedSize || artifact.sha256 !== manifest.encryptedArtifactSha256) invalid();
   // Storage metadata and unkeyed manifest checksums cannot authenticate a
   // recovered attempt. Verify the actual ciphertext and its bound identity.
   if (manifest.encryptionKeyVersion !== config.encryption.keyVersion) invalid();
+  const aad = buildBackupAad(manifest);
+  if (hash(aad) !== manifest.aadSha256) invalid();
+  if (config.appEnv === "staging") {
+    await verifyStagingArtifact({ manifest, config, objectStorage, aad, signal, fsModule, diskReserveBytes });
+    return Object.freeze({ receipt, manifest });
+  }
   const downloaded = await objectStorage.getPrivateObject({ objectKey: manifest.storageObjectKey });
   if (!Buffer.isBuffer(downloaded.body) || downloaded.body.length !== manifest.encryptedSize ||
       hash(downloaded.body) !== manifest.encryptedArtifactSha256) invalid();
-  const aad = buildBackupAad(manifest);
-  if (hash(aad) !== manifest.aadSha256) invalid();
   let plaintext;
   try {
     const decryptOptions = { ciphertext: downloaded.body,
       key: config.encryption.key.value, aad, iv: Buffer.from(manifest.encryptionIv, "base64url"),
       tag: Buffer.from(manifest.encryptionTag, "base64url") };
-    if (config.appEnv === "staging") {
-      if (await hashDecryptedBackup({ ...decryptOptions, signal }) !== manifest.plainBackupSha256) invalid();
-    } else {
-      plaintext = await decryptAndDecompressBackup(decryptOptions);
-      if (hash(plaintext) !== manifest.plainBackupSha256) invalid();
-    }
+    plaintext = await decryptAndDecompressBackup(decryptOptions);
+    if (hash(plaintext) !== manifest.plainBackupSha256) invalid();
   } catch { invalid(); }
   finally { plaintext?.fill(0); }
   return Object.freeze({ receipt, manifest });
 }
 
-async function publishOccurrenceReceipt({ manifest, config, claim, objectStorage, signal }) {
+async function publishOccurrenceReceipt({ manifest, config, claim, objectStorage, signal, fsModule = fs, diskReserveBytes }) {
   const receipt = receiptForManifest({ manifest, config, claim });
   const body = Buffer.from(`${canonicalize(receipt)}\n`);
   try {
@@ -120,7 +185,7 @@ async function publishOccurrenceReceipt({ manifest, config, claim, objectStorage
     // Another attempt won the immutable slot. Its verified artifact is the
     // single external result, including if that worker lost its SQLite lease.
   }
-  const committed = await loadOccurrenceReceipt({ config, claim, objectStorage, signal });
+  const committed = await loadOccurrenceReceipt({ config, claim, objectStorage, signal, fsModule, diskReserveBytes });
   if (!committed) invalid();
   return committed;
 }

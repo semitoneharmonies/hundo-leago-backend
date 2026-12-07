@@ -24,6 +24,19 @@ function createObjectStorageAdapter({ client, clientOwnsDownloadedBuffers = fals
   }
 
   return Object.freeze({
+    async putPrivateFile({ objectKey, filePath, ownedDirectory, byteSize, sha256,
+      contentType, metadata = {}, ifAbsent = true, signal } = {}) {
+      if (typeof client.putFile !== "function" || typeof contentType !== "string" || contentType.trim() === "" ||
+          !metadata || typeof metadata !== "object" || Array.isArray(metadata) || typeof ifAbsent !== "boolean") {
+        throw new TypeError("object storage requires a private file client");
+      }
+      return client.putFile({ key: key(objectKey), filePath, ownedDirectory, byteSize, sha256, contentType,
+        metadata: Object.freeze({ ...metadata }), visibility: "private", ifNoneMatch: ifAbsent ? "*" : null, signal });
+    },
+    async getPrivateObjectToFile({ objectKey, filePath, ownedDirectory, expectedByteSize, expectedSha256, signal } = {}) {
+      if (typeof client.getObjectToFile !== "function") throw new TypeError("object storage requires a private file client");
+      return client.getObjectToFile({ key: key(objectKey), filePath, ownedDirectory, expectedByteSize, expectedSha256, signal });
+    },
     async putPrivateObject({ objectKey, body, contentType, metadata = {}, ifAbsent = false } = {}) {
       if (
         !Buffer.isBuffer(body) ||
