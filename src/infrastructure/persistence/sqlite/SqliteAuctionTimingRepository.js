@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../../../domain/time/vancouverTime');
 const {publishLeagueChangeAnnouncement,displayDate}=require('./leagueChangeAnnouncement');
 const crypto = require('node:crypto');
 const { fail } = require('../../../domain/auctions/auctionTimingPolicy');
@@ -31,7 +32,7 @@ function createSqliteAuctionTimingRepository({ database, leagueOutboxWriter }) {
         .run(id,a.league_id,a.season_id,a.id,actorUserId,authority,clientKey,requestHash,proposed.reason,a.resolves_at_ms,proposed.closesAtMs,a.version,a.version+1,nowMs);
       if (database.prepare("UPDATE auctions SET resolves_at_ms=?,updated_at_ms=?,version=version+1 WHERE league_id=? AND id=? AND status='open' AND version=? AND resolves_at_ms=?")
         .run(proposed.closesAtMs,Math.max(nowMs,a.updated_at_ms),a.league_id,a.id,a.version,a.resolves_at_ms).changes !== 1) fail();
-      const display = new Intl.DateTimeFormat('en-CA', { timeZone: state.league.timezone, dateStyle: 'long', timeStyle: 'long' }).format(proposed.closesAtMs);
+      const display = createCivilDateTimeFormat('en-CA', { timeZone: state.league.timezone, dateStyle: 'long', timeStyle: 'long' }).format(proposed.closesAtMs);
       const message = 'An in-season auction closing time changed to ' + display + '. Open the auction to review the new deadline. Existing bids are preserved.';
       database.prepare(`INSERT INTO league_activity(id,league_id,season_id,event_type,actor_user_id,actor_authority,related_type,related_id,display_summary,reason,metadata_json,occurred_at_ms)
         VALUES(?,?,?,'league_auction_timing_changed',?,?,'auction',?,?,?,?,?)`)

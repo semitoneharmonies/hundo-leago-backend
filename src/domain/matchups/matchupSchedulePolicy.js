@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 const MATCHUP_SCHEDULE_CODES = Object.freeze({
   inputInvalid: "MATCHUP_SCHEDULE_INPUT_INVALID",
   calendarInvalid: "MATCHUP_SCHEDULE_CALENDAR_INVALID",
@@ -12,7 +13,7 @@ const FANTASY_PLAYOFF_DURATION_MS =
 const BYE = Symbol("matchup-bye");
 
 function getPartsInTZ(date, timeZone) {
-  const parts = new Intl.DateTimeFormat("en-US", {
+  const parts = createCivilDateTimeFormat("en-US", {
     timeZone,
     weekday: "short",
     year: "numeric",

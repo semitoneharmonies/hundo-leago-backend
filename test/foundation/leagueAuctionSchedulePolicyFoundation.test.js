@@ -10,11 +10,11 @@ test('custom weekly clocks accept starts immediately before the configured gap a
  assert.equal(getAuctionCreationWindow({nowMs:w.newAuctionCutoffAtMs,timeZone:zone,schedule}).canStart,false);
  assert.equal(getAuctionCreationWindow({nowMs:w.nextOpensAtMs,timeZone:zone,schedule}).canStart,true);
 });
-test('zero gap permits starts until close and custom clocks handle spring and autumn daylight changes',()=>{
+test('zero gap permits starts until close and custom clocks handle Los Angeles spring and autumn daylight changes',()=>{
  const schedule={closeWeekday:6,closeMinuteOfDay:150,creationCutoffMinutes:0};
- const spring=getAuctionCreationWindow({nowMs:at('2027-03-10T12:00:00Z'),timeZone:zone,schedule});
+ const spring=getAuctionCreationWindow({nowMs:at('2027-03-10T12:00:00Z'),timeZone:'America/Los_Angeles',schedule});
  assert.equal(spring.bidClosesAtMs,at('2027-03-14T10:30:00Z'));assert.equal(spring.newAuctionCutoffAtMs,spring.bidClosesAtMs);
- const autumn=getAuctionCreationWindow({nowMs:at('2026-10-28T12:00:00Z'),timeZone:zone,schedule});
+ const autumn=getAuctionCreationWindow({nowMs:at('2026-10-28T12:00:00Z'),timeZone:'America/Los_Angeles',schedule});
  assert.equal(autumn.bidClosesAtMs,at('2026-11-01T10:30:00Z'));
 });
 test('an unsaved schedule preserves legacy weekly and staging-daily clocks exactly',()=>{

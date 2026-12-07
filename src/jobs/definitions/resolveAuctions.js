@@ -12,7 +12,7 @@ function buildAutoAuctionRolloverId(parts) {
 function createResolveAuctionsJob({
   resolutionService,
   clock = { nowMs: Date.now },
-  timeZone = "America/Los_Angeles",
+  timeZone = "America/Vancouver",
   logger = console,
 } = {}) {
   if (

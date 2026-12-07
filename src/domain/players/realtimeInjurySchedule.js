@@ -1,8 +1,9 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 const SLOTS = Object.freeze(['13:00', '23:30']);
-const DEFAULT_TIME_ZONE = 'Etc/GMT+8';
+const DEFAULT_TIME_ZONE = 'America/Vancouver';
 const formatters = new Map();
 function formatter(timeZone) {
-  if (!formatters.has(timeZone)) formatters.set(timeZone, new Intl.DateTimeFormat('en-CA', {
+  if (!formatters.has(timeZone)) formatters.set(timeZone, createCivilDateTimeFormat('en-CA', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }));
   return formatters.get(timeZone);

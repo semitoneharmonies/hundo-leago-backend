@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 const { calculateExpandedTeamScore } = require('./expandedMatchupScoringPolicy');
 
 function matchupDates({ context, timeZone }) {
@@ -6,7 +7,7 @@ function matchupDates({ context, timeZone }) {
   if (!timeZone || !Number.isSafeInteger(startsAtMs) || !Number.isSafeInteger(endsAtMs) || endsAtMs <= startsAtMs) return [];
   let first, last;
   try {
-    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const formatter = createCivilDateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
     first = formatter.format(new Date(startsAtMs));
     last = formatter.format(new Date(endsAtMs - 1));
   } catch { return []; }
@@ -27,7 +28,7 @@ function matchupDates({ context, timeZone }) {
 function calculateMatchupDay({ context, scoring, progress, timeZone, asOfMs, date: requestedDate }) {
   if (!timeZone || !Number.isSafeInteger(asOfMs)) return null;
   if (requestedDate !== undefined && !matchupDates({ context, timeZone }).includes(requestedDate)) return null;
-  const formatter = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const formatter = createCivilDateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
   const dateOf = ms => formatter.format(new Date(ms));
   const date = requestedDate ?? dateOf(asOfMs);
   const observations = context.playerGameObservations.filter(row => dateOf(row.nhl_game_scheduled_starts_at_ms) === date);

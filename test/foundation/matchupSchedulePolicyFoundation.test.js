@@ -212,7 +212,7 @@ describe("FAD-05 explicit matchup schedule policy", () => {
 
   test("uses consecutive local Mondays across both Pacific DST directions", () => {
     const plan =
-      planExplicitMatchupSchedule(explicitInput());
+      planExplicitMatchupSchedule(explicitInput({ timeZone: "America/Los_Angeles" }));
     const fallWeek = plan.weeks.find(
       ({ startsAtMs }) =>
         startsAtMs ===
@@ -444,7 +444,7 @@ describe("FAD-05 explicit matchup schedule policy", () => {
     const oneWeekPlan = planExplicitMatchupSchedule(
       explicitInput({
         firstWeekStartsAtMs:
-          Date.parse("2027-03-08T08:00:00.000Z"),
+          Date.parse("2027-03-08T07:00:00.000Z"),
       })
     );
     assert.equal(oneWeekPlan.weeks.length, 1);
@@ -537,7 +537,7 @@ describe("FAD-05 manual Week 1 translation policy", () => {
     assert.equal(firstPlan.weeks.length, 21);
     assert.equal(
       firstPlan.lastWeekEndsAtMs,
-      Date.parse("2027-03-08T08:00:00.000Z")
+      Date.parse("2027-03-08T07:00:00.000Z")
     );
     assert.ok(
       firstPlan.lastWeekEndsAtMs <
@@ -570,7 +570,7 @@ describe("FAD-05 manual Week 1 translation policy", () => {
     assertDeeplyFrozen(firstPlan);
   });
 
-  test("recomputes both DST directions with league-local day arithmetic", () => {
+  test("recomputes both Los Angeles DST directions with league-local day arithmetic", () => {
     const playoffsStartAtMs =
       Date.parse("2027-03-22T07:00:00.000Z");
     const playoffsEndAtMs =
@@ -583,6 +583,7 @@ describe("FAD-05 manual Week 1 translation policy", () => {
         firstWeekStartsAtMs:
           SECOND_WEEK_STARTS_AT_MS,
         calendar: {
+          timeZone: "America/Los_Angeles",
           fantasyPlayoffsStartAtMs:
             playoffsStartAtMs,
           fantasyPlayoffsEndAtMs:

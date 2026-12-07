@@ -163,7 +163,7 @@ const {
 } = require("./createHttpServer");
 const { createShutdown } = require("./shutdown");
 
-const PACIFIC_TIME_ZONE = "America/Los_Angeles";
+const PACIFIC_TIME_ZONE = "America/Vancouver";
 
 function createCompatibilityBackgroundStarter({
   config,

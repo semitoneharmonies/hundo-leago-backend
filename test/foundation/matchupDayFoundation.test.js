@@ -145,13 +145,14 @@ test('day choices cover partial calendar days, nine-day opening weeks and fourte
   }
 });
 
-test('DST changes preserve every calendar date exactly once and respect exclusive week ends', () => {
+test('Los Angeles DST changes preserve every calendar date exactly once and respect exclusive week ends', () => {
   for (const [start, end, first, last] of [
     ['2026-03-02T08:00Z', '2026-03-09T07:00Z', '2026-03-02', '2026-03-08'],
     ['2026-10-26T07:00Z', '2026-11-02T08:00Z', '2026-10-26', '2026-11-01'],
   ]) {
     const data = fixture();
     Object.assign(data.context.matchup, { week_starts_at_ms: ms(start), week_ends_at_ms: ms(end) });
+    data.timeZone = 'America/Los_Angeles';
     const dates = project(data).days.map(item => item.date);
     assert.equal(dates.length, 7);
     assert.equal(new Set(dates).size, 7);

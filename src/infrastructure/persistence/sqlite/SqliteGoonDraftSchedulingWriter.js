@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../../../domain/time/vancouverTime');
 const crypto = require('node:crypto');
 const { GOON_ID } = require('./goonDraftTiming');
 const { repositoryError } = require('./SqliteRepositoryError');
@@ -95,7 +96,7 @@ function scheduleExistingGoonDraft(database, parameters) {
     version=fad_auction_cutoff_settings.version+1`).run(draft.id,GOON_ID,draft.season_id,gapMs,parameters.nowMs);
   for(const round of rollovers) insert('free_agent_draft_rollovers',round);
   if(count('free_agent_draft_rollovers')!==rollovers.length) fail();
-  const date=new Intl.DateTimeFormat('en-CA',{timeZone:league.timezone,dateStyle:'medium',timeStyle:'short'});
+  const date=createCivilDateTimeFormat('en-CA',{timeZone:league.timezone,dateStyle:'medium',timeStyle:'short'});
   publishLeagueChangeAnnouncement(database,{id:crypto.randomUUID(),leagueId:GOON_ID,actorUserId:parameters.actorUserId,
     title:'Free Agent Draft scheduled',message:`Saved Candidate Cards will be checked and processed at ${date.format(timing.candidateDeadlineAtMs)} (${league.timezone}). ${rollovers.length} rapid-auction rounds are scheduled. Review the Free Agent Draft for closing times.`,
     reason:'Commissioner confirmed the draft and season schedule.',nowMs:parameters.nowMs});

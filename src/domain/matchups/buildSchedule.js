@@ -1,7 +1,8 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function getPartsInTZ(date, timeZone) {
-  const parts = new Intl.DateTimeFormat("en-US", {
+  const parts = createCivilDateTimeFormat("en-US", {
     timeZone,
     weekday: "short",
     year: "numeric",

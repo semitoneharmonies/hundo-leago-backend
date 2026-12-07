@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../../../domain/time/vancouverTime');
 const {
   emptyScoringStats, addScoringStats, normalizeScoringStats, calculateExpandedScore,
 } = require('../../../domain/statistics/expandedScoringPolicy');
@@ -39,7 +40,7 @@ function createMatchupLiveDisplayService({ repository, liveStatistics } = {}) {
       bindings.set(row.player_id, providerId);
     }
     const latest = new Map();
-    const dateFormatter = date ? new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }) : null;
+    const dateFormatter = date ? createCivilDateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }) : null;
     for (const game of snapshot.games || []) {
       const gameId = identity(game.gameId);
       if (!gameId || !['live', 'final'].includes(game.state) || !Number.isSafeInteger(game.startsAtMs) ||

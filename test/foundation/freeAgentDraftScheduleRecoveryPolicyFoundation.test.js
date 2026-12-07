@@ -20,7 +20,8 @@ const {
   "../../src/domain/freeAgentDraft/freeAgentDraftScheduleRecoveryPolicy"
 );
 
-const VANCOUVER = "America/Vancouver";
+// Keep the recovery DST cases in a zone that still changes clocks.
+const LOS_ANGELES = "America/Los_Angeles";
 const CREATION_CUTOFF_MS = 60 * 60 * 1000;
 
 function uuid(number) {
@@ -60,7 +61,7 @@ function preOpenInput(overrides = {}) {
     fantasyPlayoffsStartAtMs: at(
       "2026-11-02T08:00:00.000Z"
     ),
-    timeZone: VANCOUVER,
+    timeZone: LOS_ANGELES,
     ...overrides,
   };
 }
@@ -80,7 +81,7 @@ function completionInput(overrides = {}) {
     fantasyPlayoffsStartAtMs: at(
       "2026-11-02T08:00:00.000Z"
     ),
-    timeZone: VANCOUVER,
+    timeZone: LOS_ANGELES,
     ...overrides,
   };
 }
@@ -114,7 +115,7 @@ describe(
           readinessAtMs: at(
             "2026-09-20T07:00:00.000Z"
           ),
-          timeZone: VANCOUVER,
+          timeZone: LOS_ANGELES,
           fantasyPlayoffsStartAtMs: at(
             "2026-11-02T08:00:00.000Z"
           ),
@@ -225,7 +226,7 @@ describe(
             fantasyPlayoffsStartAtMs: at(
               "2027-04-12T07:00:00.000Z"
             ),
-            timeZone: VANCOUVER,
+            timeZone: LOS_ANGELES,
           });
 
         assert.equal(
@@ -260,7 +261,7 @@ describe(
             fantasyPlayoffsStartAtMs: at(
               "2026-12-07T08:00:00.000Z"
             ),
-            timeZone: VANCOUVER,
+            timeZone: LOS_ANGELES,
           });
 
         assert.equal(
@@ -294,7 +295,7 @@ describe(
               fantasyPlayoffsStartAtMs: at(
                 "2026-11-02T08:00:00.000Z"
               ),
-              timeZone: VANCOUVER,
+              timeZone: LOS_ANGELES,
             }),
           {
             code:
@@ -483,7 +484,7 @@ describe(
             fantasyPlayoffsStartAtMs: at(
               "2027-04-12T07:00:00.000Z"
             ),
-            timeZone: VANCOUVER,
+            timeZone: LOS_ANGELES,
           });
 
         assert.equal(
@@ -514,7 +515,7 @@ describe(
             fantasyPlayoffsStartAtMs: at(
               "2026-12-07T08:00:00.000Z"
             ),
-            timeZone: VANCOUVER,
+            timeZone: LOS_ANGELES,
           });
 
         assert.equal(
@@ -546,7 +547,7 @@ describe(
               fantasyPlayoffsStartAtMs: at(
                 "2026-11-02T08:00:00.000Z"
               ),
-              timeZone: VANCOUVER,
+              timeZone: LOS_ANGELES,
             }),
           {
             code:

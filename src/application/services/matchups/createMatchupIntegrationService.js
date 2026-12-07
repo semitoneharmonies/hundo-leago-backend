@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../../../domain/time/vancouverTime');
 const {
   describeLiveSource,
 } = require("../../../domain/matchups/matchupScoringPolicy");
@@ -279,7 +280,7 @@ function createMatchupIntegrationService({
 
   function scheduleProjection(schedule) {
     // Format on the scheduling server: a browser may have older timezone rules.
-    const lockFormatter = new Intl.DateTimeFormat("en-US", {
+    const lockFormatter = createCivilDateTimeFormat("en-US", {
       timeZone: schedule.season.timezone,
       weekday: "long", year: "numeric", month: "long", day: "numeric",
       hour: "numeric", minute: "2-digit", hour12: true, timeZoneName: "long",

@@ -3,9 +3,9 @@ const assert=require('node:assert/strict');
 const {calendarAuctionEvents}=require('../../src/domain/leagues/calendarAuctionEvents');
 const at=Date.parse,timeZone='America/Vancouver';
 const season={regular_season_starts_at_ms:at('2026-10-01T07:00Z'),regular_season_ends_at_ms:at('2027-04-12T07:00Z'),fantasy_playoffs_start_at_ms:at('2027-03-15T07:00Z'),free_agent_draft_completed_at_ms:at('2026-10-01T07:00Z')};
-test('upcoming default weekly dates follow league-local DST and stop before playoffs without any open auction',()=>{
+test('upcoming default weekly dates follow permanent Vancouver time and stop before playoffs without any open auction',()=>{
  const events=calendarAuctionEvents({season,timeZone,nowMs:at('2026-10-28T00:00Z')});
- assert(events.some(e=>e.kind==='auction'&&e.atMs===at('2026-11-02T00:00Z')));
+ assert(events.some(e=>e.kind==='auction'&&e.atMs===at('2026-11-01T23:00Z')));
  assert(events.some(e=>e.kind==='auction-cutoff'&&e.atMs===at('2026-10-30T07:00Z')));
  assert(events.every(e=>e.atMs>=at('2026-10-28T00:00Z')&&e.atMs<season.fantasy_playoffs_start_at_ms));
  assert(events.every(e=>e.recurring===true));

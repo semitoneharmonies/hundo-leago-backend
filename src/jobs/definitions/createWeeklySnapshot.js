@@ -14,7 +14,7 @@ function createWeeklySnapshotJob({
   snapshotRepository,
   publisher = { publish() {} },
   clock = { nowMs: Date.now },
-  timeZone = "America/Los_Angeles",
+  timeZone = "America/Vancouver",
   logger = console,
 } = {}) {
   if (!leagueStore) {

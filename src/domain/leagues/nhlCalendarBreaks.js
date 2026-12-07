@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 // Verified NHL schedule publications, reviewed 2026-10-02. Never carry dates
 // into an unverified season or infer off-days from a missing game feed.
 const sources={
@@ -10,7 +11,7 @@ const seasons={
 };
 function nhlCalendarBreaks(calendar,timeZone){
  if(!Number.isSafeInteger(calendar?.regularSeasonStartsAtMs))return [];
- const parts=Object.fromEntries(new Intl.DateTimeFormat('en',{timeZone,year:'numeric',month:'numeric'}).formatToParts(calendar.regularSeasonStartsAtMs).map(p=>[p.type,p.value]));
+ const parts=Object.fromEntries(createCivilDateTimeFormat('en',{timeZone,year:'numeric',month:'numeric'}).formatToParts(calendar.regularSeasonStartsAtMs).map(p=>[p.type,p.value]));
  const year=Number(parts.year)-(Number(parts.month)<7?1:0);
  return (seasons[year]||[]).map(([firstDay,lastDay,label])=>({id:'nhl-break:'+firstDay,kind:'break',firstDay,lastDay,label,source:sources[year]}));
 }

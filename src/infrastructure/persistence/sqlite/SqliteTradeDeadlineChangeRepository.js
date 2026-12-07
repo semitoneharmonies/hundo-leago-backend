@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../../../domain/time/vancouverTime');
 const {publishLeagueChangeAnnouncement,displayDate}=require('./leagueChangeAnnouncement');
 const crypto=require('node:crypto');
 const {fail}=require('../../../domain/leagues/tradeDeadlineChangePolicy');
@@ -34,7 +35,7 @@ function createSqliteTradeDeadlineChangeRepository({database,leagueOutboxWriter}
         .run(p.proposed.tradeDeadlineAtMs,Math.max(nowMs,s.settings.updated_at_ms),leagueId,s.settings.version).changes!==1)fail();
       if(database.prepare('UPDATE leagues SET updated_at_ms=?,version=version+1 WHERE id=? AND version=?')
         .run(Math.max(nowMs,s.league.updated_at_ms),leagueId,s.league.version).changes!==1)fail();
-      const display=new Intl.DateTimeFormat('en-CA',{timeZone:s.league.timezone,dateStyle:'long',timeStyle:'long'}).format(p.proposed.tradeDeadlineAtMs);
+      const display=createCivilDateTimeFormat('en-CA',{timeZone:s.league.timezone,dateStyle:'long',timeStyle:'long'}).format(p.proposed.tradeDeadlineAtMs);
       const message=`The league trade deadline is now ${display}. Still-open proposals keep their seven-day expiry limit. Expired offers remain expired.`;
       database.prepare(`INSERT INTO league_activity(id,league_id,season_id,event_type,actor_user_id,actor_authority,related_type,related_id,display_summary,reason,metadata_json,occurred_at_ms)
         VALUES(?,?,?,'league_trade_deadline_changed',?,?,'league',?,?,?,?,?)`).run(id,leagueId,s.league.current_season_id,actorUserId,authority,leagueId,message,p.proposed.reason,

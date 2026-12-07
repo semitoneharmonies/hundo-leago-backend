@@ -6,7 +6,7 @@ const { createRefreshRealtimeInjuriesJob } = require('../../src/jobs/definitions
 const { createTargetScheduler } = require('../../src/application/services/operations/createTargetScheduler');
 const { createPlayerInjuryService } = require('../../src/application/services/players/createPlayerInjuryService');
 const { injuryProjection } = require('../../src/domain/players/injuryStatusPolicy');
-const DAY = Date.parse('2026-11-30T21:00:00Z');
+const DAY = Date.parse('2026-11-30T20:00:00Z');
 function harness(overrides = {}) {
   let at = DAY;
   const calls = [], claims = new Set();
@@ -24,7 +24,7 @@ function harness(overrides = {}) {
 }
 test('injury configuration defaults off and never changes existing data-provider settings', () => {
   const env = { NHL_COMPLETED_STATISTICS_ENABLED: 'true', NHL_LIVE_STATISTICS_ENABLED: 'true', SPORTSDATAIO_NHL_API_KEY: 'existing-secret' };
-  assert.deepEqual(loadRealtimeInjuryConfig(env), { enabled: false, timeZone: 'Etc/GMT+8', monthlyRequestLimit: 100 });
+  assert.deepEqual(loadRealtimeInjuryConfig(env), { enabled: false, timeZone: 'America/Vancouver', monthlyRequestLimit: 100 });
   assert.equal(loadRealtimeInjuryConfig(env).apiKey, null);
   assert.equal(env.SPORTSDATAIO_NHL_API_KEY, 'existing-secret');
   const key = 'private-injury-key';
@@ -33,15 +33,15 @@ test('injury configuration defaults off and never changes existing data-provider
   for (const value of ['1', 'TRUE', 'yes']) assert.throws(() => loadRealtimeInjuryConfig({ REALTIME_INJURIES_ENABLED: value }), /REALTIME_INJURIES_ENABLED/);
   assert.throws(() => loadRealtimeInjuryConfig({ REALTIME_INJURIES_ENABLED: 'true', REALTIME_INJURY_API_KEY: 'private\nsecret' }), error => !error.message.includes('private'));
 });
-test('both requested slots are fixed to the user clock and Monday is three hours before the saved live lock', () => {
+test('both requested slots follow Vancouver time and Monday is three hours before a 16:00 civil lock', () => {
   const occurrence = dueRealtimeInjuryOccurrence(DAY);
   assert.equal(occurrence.time, '13:00');
-  assert.equal(1796083200000 - occurrence.scheduledAtMs, 3 * 60 * 60_000);
-  assert.equal(dueRealtimeInjuryOccurrence(Date.parse('2026-11-26T07:30:00Z')).time, '23:30');
-  assert.equal(dueRealtimeInjuryOccurrence(Date.parse('2026-11-30T20:00:00Z')), null);
+  assert.equal(Date.parse('2026-11-30T23:00:00Z') - occurrence.scheduledAtMs, 3 * 60 * 60_000);
+  assert.equal(dueRealtimeInjuryOccurrence(Date.parse('2026-11-26T06:30:00Z')).time, '23:30');
+  assert.equal(dueRealtimeInjuryOccurrence(Date.parse('2026-11-30T21:00:00Z')), null);
   assert.equal(dueRealtimeInjuryOccurrence(DAY + 30 * 60_000).scheduledAtMs, DAY);
   assert.equal(dueRealtimeInjuryOccurrence(DAY + 30 * 60_000 + 1), null);
-  assert.equal(dueRealtimeInjuryOccurrence(Date.parse('2027-03-15T21:00:00Z')).time, '13:00');
+  assert.equal(dueRealtimeInjuryOccurrence(Date.parse('2027-03-15T20:00:00Z')).time, '13:00');
 });
 test('off-slot work does nothing and duplicate occurrence cannot make another provider request', async () => {
   const h = harness(); h.setNow(DAY - 1);

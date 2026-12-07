@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../../../domain/time/vancouverTime');
 const crypto = require('node:crypto');
 
 // Called only inside the confirmed change's transaction. Notifications stay with
@@ -17,7 +18,7 @@ function publishLeagueChangeAnnouncement(database, {id, leagueId, actorUserId, t
 }
 
 function displayDate(value, timeZone='America/Vancouver') {
-  return value == null ? 'Not set' : new Intl.DateTimeFormat('en-CA', {timeZone,dateStyle:'medium',timeStyle:'short'}).format(value);
+  return value == null ? 'Not set' : createCivilDateTimeFormat('en-CA', {timeZone,dateStyle:'medium',timeStyle:'short'}).format(value);
 }
 
 function changedDates(before, after, fields, timeZone) {

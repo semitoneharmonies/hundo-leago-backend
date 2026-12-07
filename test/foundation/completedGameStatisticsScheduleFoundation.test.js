@@ -11,14 +11,14 @@ function repository(t) {
   return { database, repository: createSqliteStatisticsScheduleRepository({ database }) };
 }
 
-test("four Pacific evening refresh slots remain correct across daylight saving changes", () => {
+test("four Vancouver evening refresh slots retain permanent Pacific time", () => {
   for (const [now, expected] of [
     ["2026-10-12T01:01:00Z", "2026-10-12T01:00:00Z"],
     ["2026-10-12T03:00:00Z", "2026-10-12T03:00:00Z"],
     ["2026-10-12T05:30:00Z", "2026-10-12T05:00:00Z"],
     ["2026-10-12T07:00:00Z", "2026-10-12T06:45:00Z"],
     ["2026-11-01T20:00:00Z", "2026-11-01T06:45:00Z"],
-    ["2026-11-02T02:01:00Z", "2026-11-02T02:00:00Z"],
+    ["2026-11-02T02:01:00Z", "2026-11-02T01:00:00Z"],
   ]) assert.equal(latestEveningOccurrence(Date.parse(now)), Date.parse(expected));
 });
 
@@ -51,10 +51,10 @@ test("failed scheduled refresh is durably retried after fifteen minutes", async 
   assert.equal(calls, 2);
 });
 
-test("morning corrections remain at eight Pacific across DST", () => {
+test("morning corrections remain at eight Vancouver across former DST dates", () => {
   for (const [now, expected] of [
     ["2026-09-30T15:01:00Z", "2026-09-30T15:00:00Z"],
-    ["2026-11-01T16:01:00Z", "2026-11-01T16:00:00Z"],
+    ["2026-11-01T16:01:00Z", "2026-11-01T15:00:00Z"],
     ["2027-03-14T15:01:00Z", "2027-03-14T15:00:00Z"],
   ]) assert.equal(latestEveningOccurrence(Date.parse(now), [8 * 60]), Date.parse(expected));
 });
@@ -84,7 +84,7 @@ test("game-aware scheduling uses half-hour slots, one morning correction and hal
   now += 30 * 60_000;
   assert.equal((await job.run()).scheduledForMs, Date.parse("2026-11-02T02:30:00Z"));
   inWindow = false; now = Date.parse("2026-11-02T17:30:00Z");
-  assert.equal((await job.run()).scheduledForMs, Date.parse("2026-11-02T16:00:00Z"));
+  assert.equal((await job.run()).scheduledForMs, Date.parse("2026-11-02T15:00:00Z"));
   now += 30 * 60_000; assert.equal((await job.run()).status, "skipped");
   failed = true; now = Date.parse("2026-11-03T12:31:00Z");
   assert.equal((await job.run()).scheduledForMs, Date.parse("2026-11-03T12:30:00Z"));

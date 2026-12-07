@@ -1,6 +1,7 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 const {nhlCalendarBreaks}=require('./nhlCalendarBreaks');
 function calendarWarnings({calendar,weeks,statuses,operations,plans,timeZone}) {
- const warnings=[],day=ms=>new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'}).format(ms);
+ const warnings=[],day=ms=>createCivilDateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'}).format(ms);
  const add=(code,message)=>warnings.push({code,message});
  const changed=plans.flatMap((p,i)=>operations[i].kind==='calendar'?p.changes:[]);
  const ordered=[...weeks].sort((a,b)=>a.startsAtMs-b.startsAtMs);

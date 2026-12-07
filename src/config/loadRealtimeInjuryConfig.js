@@ -1,4 +1,4 @@
-const DEFAULT_TIME_ZONE = 'Etc/GMT+8';
+const DEFAULT_TIME_ZONE = 'America/Vancouver';
 function invalid(field) {
   throw Object.assign(new Error(`Invalid injury configuration: ${field}`), { code: 'INJURY_CONFIGURATION_INVALID', field });
 }

@@ -428,12 +428,12 @@ function pairCounts(plan) {
 }
 
 describe("M6-02 matchup schedule policy", () => {
-  test("selects the first eligible Monday and preserves Pacific DST boundaries", () => {
+  test("selects the first eligible Monday and preserves Los Angeles DST boundaries", () => {
     const plan = planMatchupSchedule({
       teamIds: [uuid(1), uuid(2), uuid(3), uuid(4)],
       nhlRegularSeasonStartsAtMs: OPENING_MS,
       fantasyPlayoffsStartAtMs: PLAYOFFS_MS,
-      timeZone: "America/Vancouver",
+      timeZone: "America/Los_Angeles",
     });
     assert.equal(plan.weeks[0].startsAtMs, Date.parse("2026-10-12T07:00:00.000Z"));
     assert.equal(plan.weeks[0].baselineAtMs, Date.parse("2026-10-12T08:00:00.000Z"));
@@ -1333,7 +1333,7 @@ describe("T-096 atomic Week 1 shift persistence", () => {
         FIRST_WEEK_MS,
       lastWeekEndsAtMs:
         Date.parse(
-          "2027-03-08T08:00:00.000Z"
+          "2027-03-08T07:00:00.000Z"
         ),
       shiftedWeekCount: 21,
       replacedJobOccurrenceCount: 126,

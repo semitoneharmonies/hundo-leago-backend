@@ -47,7 +47,7 @@ const SPRING_CALENDAR = Object.freeze({
   fantasyPlayoffsEndAtMs: Date.parse(
     "2027-05-10T07:00:00.000Z"
   ),
-  timeZone: "America/Vancouver",
+  timeZone: "America/Los_Angeles",
   firstWeekStartsAtMs: Date.parse(
     "2027-03-08T08:00:00.000Z"
   ),
@@ -67,7 +67,7 @@ const FALL_CALENDAR = Object.freeze({
   fantasyPlayoffsEndAtMs: Date.parse(
     "2027-02-01T08:00:00.000Z"
   ),
-  timeZone: "America/Vancouver",
+  timeZone: "America/Los_Angeles",
   firstWeekStartsAtMs: Date.parse(
     "2026-10-26T07:00:00.000Z"
   ),
@@ -389,7 +389,7 @@ function plan(context, secureRandom = makeSecureRandom()) {
 
 test("approved partial first weeks complete early or recover to the next actual scoring week", () => {
   const { scoringBreaks: unusedBreaks, ...defaults } = defaultSeasonCalendar("20262027", "America/Vancouver");
-  for (const firstWeekStartsAtMs of [defaults.firstWeekStartsAtMs, Date.parse("2026-12-21T08:00:00Z")]) {
+  for (const firstWeekStartsAtMs of [defaults.firstWeekStartsAtMs, Date.parse("2026-12-21T07:00:00Z")]) {
     const calendar = { ...defaults, firstWeekStartsAtMs, timeZone: "America/Vancouver" };
     const early = makeContext({ calendar, recoveryKind: "completion", recoveryAtMs: firstWeekStartsAtMs - 1 });
     assert.equal(plan(early).result.action, "no_op");
@@ -400,7 +400,7 @@ test("approved partial first weeks complete early or recover to the next actual 
     assert.equal(recovered.decision.removedRegularSeasonWeekCount, 1);
     assert.equal(recovered.decision.frozenFadFirstMatchupStartsAtMs, firstWeekStartsAtMs);
     if (firstWeekStartsAtMs !== defaults.firstWeekStartsAtMs) {
-      assert.equal(recovered.decision.competitionFirstMatchupStartsAtMs, Date.parse("2026-12-26T08:00:00Z"));
+      assert.equal(recovered.decision.competitionFirstMatchupStartsAtMs, Date.parse("2026-12-26T07:00:00Z"));
     }
     const exhausted = makeContext({ calendar, recoveryKind: "completion", recoveryAtMs: calendar.fantasyPlayoffsStartAtMs });
     assertServiceError(() => plan(exhausted), {

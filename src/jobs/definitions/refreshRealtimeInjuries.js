@@ -3,7 +3,7 @@ const { resolveRealtimeIdentityCandidates } = require('../../domain/players/real
 const { createJobRunner } = require('../runJob');
 
 function createRefreshRealtimeInjuriesJob({ repository, adapter, recoveryReader, initialMappings = [], clock,
-  timeZone = 'Etc/GMT+8', logger = console } = {}) {
+  timeZone = 'America/Vancouver', logger = console } = {}) {
   if (!repository?.claim || !repository?.apply || !repository?.registerMappings || !repository?.listMappings
     || !repository?.readIdentityCatalogue || !adapter?.fetchSnapshot || !clock?.nowMs || !Array.isArray(initialMappings)) {
     throw new TypeError('The injury job requires its own repository, provider and clock.');

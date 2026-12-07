@@ -1,3 +1,4 @@
+const { createCivilDateTimeFormat } = require('../time/vancouverTime');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const UUID_PATTERN =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -168,7 +169,7 @@ function validateAuctionCreationCommand(input) {
 function zonedParts(timestampMs, timeZone) {
   let formatter;
   try {
-    formatter = new Intl.DateTimeFormat("en-US", {
+    formatter = createCivilDateTimeFormat("en-US", {
       timeZone,
       weekday: "short",
       year: "numeric",
