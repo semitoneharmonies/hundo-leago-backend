@@ -4,7 +4,7 @@ const { performance } = require("node:perf_hooks");
 const { isMainThread, parentPort, workerData } = require("node:worker_threads");
 
 function checkpoint(binding) {
-  const Database = require("better-sqlite3");
+  const { openExistingCheckpointDatabase } = require("../../database/connection");
   const { inspectStatisticsCheckpointBinding } = require("./createBackgroundStatisticsPersistence");
   const assert = require("node:assert/strict");
   assert(binding && path.isAbsolute(binding.databasePath));
@@ -15,7 +15,7 @@ function checkpoint(binding) {
   assert.equal(stat.dev.toString(), binding.dev); assert.equal(stat.ino.toString(), binding.ino);
   let database;
   try {
-    database = new Database(binding.databasePath, { fileMustExist: true, timeout: 0 });
+    database = openExistingCheckpointDatabase({ databasePath: binding.databasePath });
     database.pragma("busy_timeout = 0");
     database.pragma("foreign_keys = ON");
     database.pragma("synchronous = FULL");

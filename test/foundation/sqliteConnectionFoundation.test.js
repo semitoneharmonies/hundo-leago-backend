@@ -9,6 +9,7 @@ const {
   REQUIRED_PRAGMAS,
   compareVersions,
   openDatabase,
+  openExistingCheckpointDatabase,
 } = require("../../src/infrastructure/database/connection");
 
 const ROOT_DIRECTORY = path.resolve(__dirname, "..", "..");
@@ -44,6 +45,29 @@ function assertConnectionError(code) {
 }
 
 describe("SQLite driver and connection foundation", () => {
+  test("opens only an existing checkpoint file without applying application configuration", (t) => {
+    const root = createTemporaryRoot(t, "hundo-checkpoint-open-");
+    const missing = path.join(root, "missing", "state.sqlite3");
+    assert.throws(() => openExistingCheckpointDatabase({ databasePath: missing }), assertConnectionError("DATABASE_OPEN_FAILED"));
+    assert.equal(fs.existsSync(path.dirname(missing)), false);
+    assert.throws(() => openExistingCheckpointDatabase({ databasePath: "relative.sqlite3" }), assertConnectionError("DATABASE_PATH_REQUIRED"));
+    assert.throws(() => openExistingCheckpointDatabase({ databasePath: root }), assertConnectionError("DATABASE_PATH_UNSUPPORTED"));
+    const databasePath = path.join(root, "existing.sqlite3");
+    const original = openDatabase({ databasePath }).database;
+    original.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('unchanged'); PRAGMA user_version = 7;");
+    original.pragma("journal_mode = DELETE");
+    original.close();
+    const before = fs.readFileSync(databasePath);
+    const connection = openExistingCheckpointDatabase({ databasePath });
+    try {
+      assert.equal(connection.pragma("busy_timeout", { simple: true }), 0);
+      assert.equal(connection.pragma("journal_mode", { simple: true }), "delete");
+      assert.equal(connection.pragma("user_version", { simple: true }), 7);
+      assert.equal(connection.prepare("SELECT value FROM retained").get().value, "unchanged");
+    } finally { connection.close(); }
+    assert.deepEqual(fs.readFileSync(databasePath), before);
+  });
+
   test("pins the exact approved driver behind one infrastructure import", () => {
     const packageJson = readJson("package.json");
     const packageLock = readJson("package-lock.json");

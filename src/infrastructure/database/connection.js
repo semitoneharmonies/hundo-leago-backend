@@ -278,6 +278,26 @@ function openDatabase(options = {}) {
   }
 }
 
+// A checkpoint worker owns its identity checks and connection settings. Opening
+// its existing file must not create a database or apply application bootstrap.
+function openExistingCheckpointDatabase({ databasePath } = {}) {
+  if (typeof databasePath !== "string" || !path.isAbsolute(databasePath) ||
+      path.resolve(databasePath) !== databasePath) {
+    throw connectionError("DATABASE_PATH_REQUIRED", "An existing canonical database path is required.");
+  }
+  try {
+    const stat = fs.lstatSync(databasePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
+        fs.realpathSync(databasePath) !== databasePath) {
+      throw connectionError("DATABASE_PATH_UNSUPPORTED", "The checkpoint database must be an existing regular file.");
+    }
+    return new Database(databasePath, { fileMustExist: true, timeout: 0 });
+  } catch (error) {
+    if (error instanceof DatabaseConnectionError) throw error;
+    throw connectionError("DATABASE_OPEN_FAILED", "The existing checkpoint database could not be opened.", error);
+  }
+}
+
 function openReadonlyDatabase({ databasePath } = {}) {
   if (
     typeof databasePath !== "string" ||
@@ -312,6 +332,7 @@ module.exports = {
   compareVersions,
   configureDatabase,
   openDatabase,
+  openExistingCheckpointDatabase,
   openReadonlyDatabase,
   resolveDatabasePath,
 };
