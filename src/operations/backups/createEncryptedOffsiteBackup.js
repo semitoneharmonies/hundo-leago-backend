@@ -4,17 +4,20 @@ const path = require("node:path");
 
 const {
   compressAndEncryptBackup,
+  compressAndEncryptBackupFile,
 } = require("../../infrastructure/backups/backupArtifactCrypto");
 const {
   APPROVED_REASONS,
   BACKUP_FILE_NAME,
   createVerifiedBackup,
 } = require("../../infrastructure/database/sqliteBackup");
+const { createVerifiedBackupInWorker } = require("../../infrastructure/database/createVerifiedBackupInWorker");
 const {
   canonicalize,
 } = require("../../infrastructure/migration/sourceInventory");
 
 const FORMAT_VERSION = 2;
+const MAX_STAGING_ARTIFACT_BYTES = 48 * 1024 * 1024;
 const RETENTION_CLASSES = Object.freeze([
   "hourly",
   "daily",
@@ -45,6 +48,12 @@ function fail(code, message, cause) {
 
 function hashBuffer(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function assertStagingArtifactSize(byteSize) {
+  if (!Number.isSafeInteger(byteSize) || byteSize < 1 || byteSize > MAX_STAGING_ARTIFACT_BYTES) {
+    fail("BACKUP_ARTIFACT_TOO_LARGE", "The staging encrypted backup exceeds its safe memory limit.");
+  }
 }
 
 function migrationChecksumSetId(migrations) {
@@ -147,13 +156,17 @@ async function createEncryptedOffsiteBackup({
   createId = crypto.randomUUID,
   randomBytes = crypto.randomBytes,
   scheduledOccurrence = null,
+  executionMode = "inline",
+  signal,
 } = {}) {
   assertDependencies(config, objectStorage);
   if (
     !APPROVED_REASONS.includes(reason) ||
     !RETENTION_CLASSES.includes(retentionClass) ||
     typeof nowMs !== "function" ||
-    typeof createId !== "function"
+    typeof createId !== "function" ||
+    !["inline", "isolated-streaming"].includes(executionMode) ||
+    (executionMode === "isolated-streaming" && config.appEnv !== "staging")
   ) {
     fail("BACKUP_INPUT_INVALID", "Approved backup operation input is required.");
   }
@@ -204,16 +217,18 @@ async function createEncryptedOffsiteBackup({
   try {
     fs.mkdirSync(workDirectory, { recursive: false });
     ownsWorkDirectory = true;
-    const verified = await createVerifiedBackup({
+    const snapshotOptions = {
       databasePath,
       outputDirectory: verifiedDirectory,
       environment: config.appEnv,
       reason,
       capturedAtMs: createdAtMs,
       temporaryRoot: config.persistentRoot,
-    });
+    };
+    const verified = executionMode === "isolated-streaming"
+      ? await createVerifiedBackupInWorker(snapshotOptions, { signal })
+      : await createVerifiedBackup(snapshotOptions);
     const plaintextPath = path.join(verifiedDirectory, BACKUP_FILE_NAME);
-    const plaintext = fs.readFileSync(plaintextPath);
     const internalManifest = JSON.parse(
       fs.readFileSync(path.join(verifiedDirectory, "backup-manifest.json"), "utf8")
     );
@@ -244,12 +259,18 @@ async function createEncryptedOffsiteBackup({
       ...(scheduleEvidence ? { scheduledOccurrence: scheduleEvidence } : {}),
     };
     const aad = buildBackupAad(aadManifest);
-    const encrypted = await compressAndEncryptBackup({
-      plaintext,
-      key: config.encryption.key.value,
-      aad,
-      randomBytes,
-    });
+    let encrypted;
+    if (executionMode === "isolated-streaming") {
+      const encryptedPath = path.join(workDirectory, "encrypted.sqlite3.gz.enc");
+      const metadata = await compressAndEncryptBackupFile({ plaintextPath, encryptedPath,
+        key: config.encryption.key.value, aad, randomBytes, signal });
+      signal?.throwIfAborted();
+      assertStagingArtifactSize(metadata.compressedSize);
+      encrypted = { ...metadata, ciphertext: fs.readFileSync(encryptedPath) };
+    } else {
+      encrypted = await compressAndEncryptBackup({ plaintext: fs.readFileSync(plaintextPath),
+        key: config.encryption.key.value, aad, randomBytes });
+    }
     const encryptedArtifactSha256 = hashBuffer(encrypted.ciphertext);
     await objectStorage.putPrivateObject({
       objectKey: storageObjectKey,
@@ -347,8 +368,10 @@ async function createEncryptedOffsiteBackup({
 module.exports = {
   EncryptedBackupError,
   FORMAT_VERSION,
+  MAX_STAGING_ARTIFACT_BYTES,
   RETENTION_CLASSES,
   buildBackupAad,
+  assertStagingArtifactSize,
   calculateExternalManifestChecksum,
   createEncryptedOffsiteBackup,
   hashBuffer,

@@ -52,8 +52,18 @@ function backupError(code, message, options) {
 }
 
 function hashFile(filePath) {
-  return crypto.createHash("sha256")
-    .update(fs.readFileSync(filePath)).digest("hex");
+  const hash = crypto.createHash("sha256");
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  const descriptor = fs.openSync(filePath, "r");
+  try {
+    let length;
+    while ((length = fs.readSync(descriptor, chunk, 0, chunk.length, null)) !== 0) {
+      hash.update(chunk.subarray(0, length));
+    }
+    return hash.digest("hex");
+  } finally {
+    fs.closeSync(descriptor);
+  }
 }
 
 function isInside(root, target) {

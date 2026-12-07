@@ -1,8 +1,8 @@
 const crypto = require("node:crypto");
 const { canonicalize } = require("../../infrastructure/migration/sourceInventory");
 const { readManifest } = require("./restoreEncryptedBackupToCleanPath");
-const { buildBackupAad } = require("./createEncryptedOffsiteBackup");
-const { decryptAndDecompressBackup } = require("../../infrastructure/backups/backupArtifactCrypto");
+const { buildBackupAad, assertStagingArtifactSize } = require("./createEncryptedOffsiteBackup");
+const { decryptAndDecompressBackup, hashDecryptedBackup } = require("../../infrastructure/backups/backupArtifactCrypto");
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -58,7 +58,7 @@ function receiptForManifest({ manifest, config, claim }) {
   return Object.freeze({ ...body, receiptChecksum: checksum(body) });
 }
 
-async function loadOccurrenceReceipt({ config, claim, objectStorage }) {
+async function loadOccurrenceReceipt({ config, claim, objectStorage, signal }) {
   const key = occurrenceReceiptKey({ config, claim });
   let remote;
   try { remote = await objectStorage.getPrivateObject({ objectKey: key }); }
@@ -82,6 +82,7 @@ async function loadOccurrenceReceipt({ config, claim, objectStorage }) {
   if (!Buffer.isBuffer(manifestObject.body) || manifestObject.body.length > 1024 * 1024) invalid();
   const manifest = readManifest(manifestObject.body);
   if (canonicalize(receiptForManifest({ manifest, config, claim })) !== canonicalize(receipt)) invalid();
+  if (config.appEnv === "staging") assertStagingArtifactSize(manifest.encryptedSize);
   const artifact = await objectStorage.headPrivateObject({ objectKey: manifest.storageObjectKey });
   if (artifact?.byteSize !== manifest.encryptedSize || artifact.sha256 !== manifest.encryptedArtifactSha256) invalid();
   // Storage metadata and unkeyed manifest checksums cannot authenticate a
@@ -94,16 +95,21 @@ async function loadOccurrenceReceipt({ config, claim, objectStorage }) {
   if (hash(aad) !== manifest.aadSha256) invalid();
   let plaintext;
   try {
-    plaintext = await decryptAndDecompressBackup({ ciphertext: downloaded.body,
+    const decryptOptions = { ciphertext: downloaded.body,
       key: config.encryption.key.value, aad, iv: Buffer.from(manifest.encryptionIv, "base64url"),
-      tag: Buffer.from(manifest.encryptionTag, "base64url") });
-    if (hash(plaintext) !== manifest.plainBackupSha256) invalid();
+      tag: Buffer.from(manifest.encryptionTag, "base64url") };
+    if (config.appEnv === "staging") {
+      if (await hashDecryptedBackup({ ...decryptOptions, signal }) !== manifest.plainBackupSha256) invalid();
+    } else {
+      plaintext = await decryptAndDecompressBackup(decryptOptions);
+      if (hash(plaintext) !== manifest.plainBackupSha256) invalid();
+    }
   } catch { invalid(); }
   finally { plaintext?.fill(0); }
   return Object.freeze({ receipt, manifest });
 }
 
-async function publishOccurrenceReceipt({ manifest, config, claim, objectStorage }) {
+async function publishOccurrenceReceipt({ manifest, config, claim, objectStorage, signal }) {
   const receipt = receiptForManifest({ manifest, config, claim });
   const body = Buffer.from(`${canonicalize(receipt)}\n`);
   try {
@@ -114,7 +120,7 @@ async function publishOccurrenceReceipt({ manifest, config, claim, objectStorage
     // Another attempt won the immutable slot. Its verified artifact is the
     // single external result, including if that worker lost its SQLite lease.
   }
-  const committed = await loadOccurrenceReceipt({ config, claim, objectStorage });
+  const committed = await loadOccurrenceReceipt({ config, claim, objectStorage, signal });
   if (!committed) invalid();
   return committed;
 }

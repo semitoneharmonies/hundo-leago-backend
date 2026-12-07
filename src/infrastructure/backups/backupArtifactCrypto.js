@@ -1,4 +1,7 @@
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const { Readable, Writable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const { promisify } = require("node:util");
 const zlib = require("node:zlib");
 
@@ -38,6 +41,24 @@ async function compressAndEncryptBackup({ plaintext, key, aad, randomBytes = cry
   });
 }
 
+async function compressAndEncryptBackupFile({ plaintextPath, encryptedPath, key, aad,
+  randomBytes = crypto.randomBytes, signal } = {}) {
+  requireBuffer(key, "a 32-byte key", 32);
+  requireBuffer(aad, "canonical additional authenticated data");
+  if (typeof randomBytes !== "function") throw new TypeError("backup crypto requires secure randomness");
+  const iv = randomBytes(IV_BYTES);
+  requireBuffer(iv, "a random 12-byte IV", IV_BYTES);
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv, { authTagLength: TAG_BYTES });
+  cipher.setAAD(aad);
+  // The caller owns a unique workspace and removes partial output on failure.
+  // AES-GCM ciphertext has the same length as the compressed plaintext.
+  await pipeline(fs.createReadStream(plaintextPath),
+    zlib.createGzip({ level: zlib.constants.Z_BEST_COMPRESSION }), cipher,
+    fs.createWriteStream(encryptedPath, { flags: "wx", mode: 0o600 }), { signal });
+  return Object.freeze({ compressedSize: fs.statSync(encryptedPath).size,
+    iv: Buffer.from(iv), tag: cipher.getAuthTag() });
+}
+
 async function decryptAndDecompressBackup({ ciphertext, key, aad, iv, tag } = {}) {
   requireBuffer(ciphertext, "an encrypted payload");
   requireBuffer(key, "a 32-byte key", 32);
@@ -56,10 +77,37 @@ async function decryptAndDecompressBackup({ ciphertext, key, aad, iv, tag } = {}
   return gunzip(compressed);
 }
 
+async function hashDecryptedBackup({ ciphertext, key, aad, iv, tag, signal } = {}) {
+  requireBuffer(ciphertext, "an encrypted payload");
+  requireBuffer(key, "a 32-byte key", 32);
+  requireBuffer(aad, "canonical additional authenticated data");
+  requireBuffer(iv, "a 12-byte IV", IV_BYTES);
+  requireBuffer(tag, "a 16-byte authentication tag", TAG_BYTES);
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_BYTES });
+  decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  const hash = crypto.createHash("sha256");
+  const chunks = function* () {
+    for (let offset = 0; offset < ciphertext.length; offset += 64 * 1024) {
+      yield ciphertext.subarray(offset, offset + 64 * 1024);
+    }
+  };
+  await pipeline(Readable.from(chunks(), { objectMode: false }), decipher, zlib.createGunzip(),
+    new Writable({ write(chunk, encoding, done) {
+      hash.update(chunk);
+      chunk.fill(0);
+      done();
+    } }), { signal });
+  // No digest is accepted before AES-GCM authentication and gzip both finish.
+  return hash.digest("hex");
+}
+
 module.exports = {
   ALGORITHM,
   IV_BYTES,
   TAG_BYTES,
   compressAndEncryptBackup,
+  compressAndEncryptBackupFile,
   decryptAndDecompressBackup,
+  hashDecryptedBackup,
 };

@@ -44,6 +44,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
     let claim = null;
     let heartbeat = null;
     let leaseError = null;
+    const backupAbort = new AbortController();
     function renew() {
       if (leaseError) throw leaseError;
       claim = repository.renew({ claim, nowMs: nowMs() });
@@ -56,7 +57,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
       if (claimed.status !== "claimed") return claimed;
       claim = claimed.claim;
       heartbeat = setIntervalFunction(() => {
-        try { renew(); } catch (error) { leaseError = error; }
+        try { renew(); } catch (error) { leaseError = error; backupAbort.abort(); }
       }, INTERVAL_MS);
       heartbeat?.unref?.();
       // Every external boundary rechecks ownership. Attempts retain distinct
@@ -67,7 +68,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
         renew();
         return result;
       }]));
-      const resumed = await loadOccurrenceReceipt({ config, claim, objectStorage: guardedStorage });
+      const resumed = await loadOccurrenceReceipt({ config, claim, objectStorage: guardedStorage, signal: backupAbort.signal });
       if (resumed) {
         const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(resumed) });
         logger.info("scheduled_backup.verified", { backupId: completion.backupId });
@@ -79,7 +80,9 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
       const result = await createEncryptedOffsiteBackup({ databasePath, config, objectStorage: guardedStorage,
         reason: `scheduled-${claim.cadence}`, retentionClass: claim.cadence,
         requestedByType: "backup_scheduler", requestedById: claim.runId, backendBuildId,
-        createId: () => claim.backupId, nowMs, scheduledOccurrence });
+        createId: () => claim.backupId, nowMs, scheduledOccurrence,
+        executionMode: config.appEnv === "staging" ? "isolated-streaming" : "inline",
+        signal: backupAbort.signal });
       const remote = await guardedStorage.getPrivateObject({ objectKey: result.manifestObjectKey });
       const manifest = readManifest(remote.body);
       if (manifest.backupId !== claim.backupId || manifest.manifestChecksum !== result.manifestChecksum ||
@@ -91,7 +94,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
           canonicalize(manifest.scheduledOccurrence) !== canonicalize({ ...scheduledOccurrence, completionReceiptRequired: true })) {
         throw new Error("Scheduled backup manifest does not match its occurrence");
       }
-      const qualified = await publishOccurrenceReceipt({ manifest, config, claim, objectStorage: guardedStorage });
+      const qualified = await publishOccurrenceReceipt({ manifest, config, claim, objectStorage: guardedStorage, signal: backupAbort.signal });
       const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(qualified) });
       logger.info("scheduled_backup.verified", { backupId: completion.backupId });
       return completion;
@@ -99,7 +102,8 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
       if (claim) {
         try { repository.fail({ claim, nowMs: nowMs() }); } catch { /* An expired owner cannot change the replacement attempt. */ }
       }
-      const code = error?.code === "BACKUP_DISK_SPACE_INSUFFICIENT" ? error.code : "SCHEDULED_BACKUP_FAILED";
+      const code = ["BACKUP_DISK_SPACE_INSUFFICIENT", "BACKUP_ARTIFACT_TOO_LARGE"].includes(error?.code)
+        ? error.code : "SCHEDULED_BACKUP_FAILED";
       logger.error("scheduled_backup.failed", { code });
       return Object.freeze({ status: "failed", code });
     } finally { if (heartbeat !== null) clearIntervalFunction(heartbeat); }
