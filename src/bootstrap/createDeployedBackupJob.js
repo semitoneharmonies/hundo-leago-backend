@@ -1,6 +1,7 @@
 const { createSqliteScheduledBackupRepository } = require("../infrastructure/persistence/sqlite/SqliteScheduledBackupRepository");
 const { createObjectStorageAdapter } = require("../infrastructure/backups/createObjectStorageAdapter");
 const { createS3CompatibleClient } = require("../infrastructure/backups/createS3CompatibleClient");
+const { createStreamingBackupFetch } = require("../infrastructure/backups/createStreamingBackupFetch");
 const { createScheduledBackupJob } = require("../operations/backups/createScheduledBackupJob");
 
 function selectBackupCadence({ appEnv, leagueWriteMode, hasActiveSeason }) {
@@ -25,8 +26,10 @@ function createDeployedBackupJob({ database, config, logger, fetchImplementation
   const objectStorage = createObjectStorageAdapter({ client: createS3CompatibleClient({
     endpoint: storage.endpoint, region: storage.region, bucket: storage.bucket,
     accessKeyId: storage.accessKeyId.value, secretAccessKey: storage.secretAccessKey.value,
-    fetchImplementation, requestTimeoutMs: 60_000,
-  }) });
+    fetchImplementation: config.appEnv === "staging"
+      ? createStreamingBackupFetch({ fetchImplementation }) : fetchImplementation,
+    requestTimeoutMs: 60_000,
+  }), clientOwnsDownloadedBuffers: config.appEnv === "staging" });
   const activeSeason = database.prepare("SELECT 1 FROM seasons WHERE status='active' LIMIT 1");
   return createScheduledBackupJob({ ...jobOptions, databasePath: config.databasePath, config: backup,
     repository, objectStorage, backendBuildId: config.buildId, logger,

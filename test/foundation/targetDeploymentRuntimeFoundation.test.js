@@ -269,14 +269,17 @@ test("deployed backup worker starts during maintenance and shutdown waits for ve
         firstRequest();
         await uploadAllowed;
         assert.equal(objects.has(url), false);
-        objects.set(url, { body: Buffer.from(options.body), sha256: options.headers["x-amz-meta-sha256"] });
+        assert.equal(options.duplex, "half");
+        const body = Buffer.from(await new Response(options.body).arrayBuffer());
+        assert.equal(body.length, Number(options.headers["content-length"]));
+        objects.set(url, { body, sha256: options.headers["x-amz-meta-sha256"] });
         return { ok: true };
       }
       const object = objects.get(url);
       if (!object) return { ok: false, status: 404 };
       assert.ok(object);
       return options.method === "HEAD" ? { ok: true, headers: new Headers({ "content-length": String(object.body.length), "x-amz-meta-sha256": object.sha256 }) }
-        : { ok: true, arrayBuffer: async () => object.body };
+        : new Response(object.body, { headers: { "content-length": String(object.body.length) } });
     },
   });
   t.after(async () => { allowUpload(); await runtime.close(); fs.rmSync(paths.persistentRoot, { recursive: true, force: true }); });

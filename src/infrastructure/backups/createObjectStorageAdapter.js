@@ -1,4 +1,7 @@
-function createObjectStorageAdapter({ client } = {}) {
+function createObjectStorageAdapter({ client, clientOwnsDownloadedBuffers = false } = {}) {
+  if (typeof clientOwnsDownloadedBuffers !== "boolean") {
+    throw new TypeError("object storage requires explicit download ownership");
+  }
   for (const method of ["getObject", "headObject", "putObject"]) {
     if (!client || typeof client[method] !== "function") {
       throw new TypeError("object storage requires a complete private client");
@@ -49,7 +52,10 @@ function createObjectStorageAdapter({ client } = {}) {
       if (!result || !Buffer.isBuffer(result.body)) {
         throw new Error("The private object response is invalid.");
       }
-      return Object.freeze({ ...result, body: Buffer.from(result.body) });
+      // Only the staging composition opts in for its private, stateless S3
+      // client, which allocates a fresh unshared download on every GET. Other
+      // clients retain the defensive copy protecting shared/cached buffers.
+      return Object.freeze({ ...result, body: clientOwnsDownloadedBuffers ? result.body : Buffer.from(result.body) });
     },
   });
 }

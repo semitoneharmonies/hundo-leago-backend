@@ -2,6 +2,7 @@ const { createHash } = require("node:crypto");
 const { assertNhlSeasonKey } = require("../../domain/statistics/statisticsPolicy");
 const { EXPANDED_SCORING_VERSION, usesExpandedScoring, emptyScoringStats, addScoringStats } = require("../../domain/statistics/expandedScoringPolicy");
 const { normalizeExpandedReports } = require("./normalizeExpandedReports");
+const { readNhlSeasonSchedule } = require("./NhlSeasonSchedule");
 
 const PROVIDER_NAME = "nhl-completed-games";
 const PLAYER_IDENTITY_PROVIDER = "nhl";
@@ -150,31 +151,41 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
       if (expanded) expandedTotals.set(id, emptyScoringStats());
     }
     for (const required of requiredPlayers) if (!totals.has(identity(required.providerPlayerId))) fail("A required NHL player is missing from the catalog.");
-    const rawGames = await pages("game", `season=${season} and gameType=2`);
-    if (rawGames.length === 0) fail("The NHL season schedule is unavailable.");
+    const schedule = await readNhlSeasonSchedule({ season, nowMs: startedAtMs, json });
     const games = new Map();
-    for (const row of rawGames) {
-      const id = identity(row.id);
-      if (String(row.season) !== season || row.gameType !== 2 || games.has(id)) fail("NHL schedule identities are inconsistent.");
-      games.set(id, { id, startsAtMs: easternStart(row.easternStartTime), homeTeamId: identity(row.homeTeamId), awayTeamId: identity(row.visitingTeamId), final: row.gameStateId === 7 });
+    for (let offset = 0; offset < schedule.length; offset += 4) {
+      const batch = await Promise.all(schedule.slice(offset, offset + 4).map(async scheduled => {
+        const { id, startsAtMs, homeTeamId, awayTeamId } = scheduled;
+        const game = { id, startsAtMs, homeTeamId, awayTeamId, final: false };
+        if (startsAtMs > startedAtMs && ["FUT", "PRE"].includes(scheduled.gameState)) return game;
+        // The game endpoint supports individual identities; season filters are rejected.
+        const rows = await pages("game", `id=${id}`);
+        const row = rows[0];
+        if (rows.length !== 1 || identity(row?.id) !== id || String(row.season) !== season || row.gameType !== 2 ||
+            easternStart(row.easternStartTime) !== startsAtMs || identity(row.homeTeamId) !== homeTeamId ||
+            identity(row.visitingTeamId) !== awayTeamId || !Number.isSafeInteger(row.gameStateId)) {
+          fail("NHL schedule identities are inconsistent.");
+        }
+        return { ...game, final: row.gameStateId === 7 };
+      }));
+      for (const game of batch) games.set(game.id, game);
     }
     const completed = [...games.values()].filter((game) => game.final);
     const appearancesByPlayer = new Map();
     if (completed.some((game) => game.startsAtMs > startedAtMs)) fail("A completed NHL game starts in the future.");
     // Restrict rows to explicitly completed games and verify each game, including zero scorers.
-    for (let offset = 0; offset < completed.length; offset += 200) {
-      const batch = completed.slice(offset, offset + 200);
+    for (let offset = 0; offset < completed.length; offset += 50) {
+      const batch = completed.slice(offset, offset + 50);
       const expression = `gameId in (${batch.map(({ id }) => id).join(",")})`;
-      const pageOptions = expanded ? { pageSize: 1000 } : {};
-      const rows = await pages("skater/summary", expression, pageOptions);
+      const rows = await pages("skater/summary", expression);
       if (rows.length === 0) fail("Completed NHL games have no statistics.");
       if (expanded) {
         // Each full refresh rereads every completed game, including historical
         // corrections. Bulk reports avoid thousands of individual game calls.
-        const realtime = await pages("skater/realtime", expression, pageOptions);
-        const scoring = await pages("skater/scoringpergame", expression, pageOptions);
-        const penalties = await pages("skater/penalties", expression, pageOptions);
-        const penaltyShots = await pages("skater/penaltyShots", expression, pageOptions);
+        const realtime = await pages("skater/realtime", expression);
+        const scoring = await pages("skater/scoringpergame", expression);
+        const penalties = await pages("skater/penalties", expression);
+        const penaltyShots = await pages("skater/penaltyShots", expression);
         const penaltyShotLandings = [];
         for (const gameId of new Set(penaltyShots.filter((row) => row.penaltyShotsGoals > 0).map((row) => String(row.gameId)))) {
           const landing = await json(`${WEB_ORIGIN}/v1/gamecenter/${gameId}/landing`);
