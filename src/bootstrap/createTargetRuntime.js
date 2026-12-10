@@ -3815,6 +3815,9 @@ function createTargetRuntime({
     filename: database.name && !database.memory ? require("node:path").resolve(database.name) + ".analytics.sqlite3" : ":memory:",
     clock: () => securityFoundations.clock.nowMs(),
     buildId: securityFoundations.config.buildId,
+    readLeagueDirectory() {
+      return database.prepare("SELECT id,name FROM leagues WHERE status<>'deleted' ORDER BY name_normalized,id").all();
+    },
     readOperations: createOperationalAnalyticsReader({ database,
       dailyFilename: database.name && !database.memory ? require("node:path").resolve(database.name) + ".hundo-daily.sqlite3" : ":memory:",
       clock: () => securityFoundations.clock.nowMs(),

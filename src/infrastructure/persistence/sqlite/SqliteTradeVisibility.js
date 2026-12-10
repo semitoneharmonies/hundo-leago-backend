@@ -84,7 +84,13 @@ function createSqliteTradeVisibility(database) {
       ? `${proposal.proposingTeam.name} sent a trade proposal to ${recipients}.`
       : null;
     if (proposal && canViewDetails(proposal, viewer)) {
-      return proposalSummary ? Object.freeze({ ...row, display_summary: proposalSummary }) : row;
+      // Creation activity contains the original terms. Once edited, those terms
+      // remain internal audit evidence even after final execution becomes public.
+      const originalTermsSuperseded = row.event_type === 'trade_proposal_created' &&
+        database.prepare("SELECT 1 FROM trade_events WHERE league_id = @leagueId AND trade_id = @tradeId AND event_type = 'proposal_edited' LIMIT 1").get(input);
+      const visible = originalTermsSuperseded ? { ...row,
+        metadata_json: JSON.stringify({ proposalId: row.related_id, originalTermsSuperseded: true }) } : row;
+      return proposalSummary ? Object.freeze({ ...visible, display_summary: proposalSummary }) : visible;
     }
     // Preserve durable historical completion announcements whose original trade
     // was imported separately; a pending or unknown event never gets this bypass.
@@ -93,6 +99,7 @@ function createSqliteTradeVisibility(database) {
     // Describe the event, rather than making a declined offer sound newly sent.
     const outcome = {
       trade_proposal_rejected: ' was declined',
+      trade_proposal_edited: ' was edited by its sender',
       trade_proposal_cancelled: ' was cancelled',
       trade_proposal_automatically_cancelled: ' was automatically cancelled',
       trade_proposal_expired: ' expired',

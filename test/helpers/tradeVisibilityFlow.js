@@ -32,7 +32,7 @@ async function runTradeVisibilityFlow(t, { createRuntime, IDS, NOW_MS, authentic
   const app = express();
   app.use(createTradeRouter({ requestSecurity: security, tradeReadService: runtime.readService, tradeProposalService: list, tradeCreationService: runtime.service,
     tradeLifecycleService: runtime.lifecycleService, tradeAcceptancePreviewService: runtime.acceptancePreviewService, tradeAcceptanceService: runtime.acceptanceService }));
-  app.use(createActivityNotificationRouter({ requestSecurity: security, leagueActivityService: activity, notificationService: Object.fromEntries(['list', 'markAllRead', 'markBatchRead', 'markRead'].map(k => [k, () => { throw Error('Unexpected notification call'); }])) }));
+  app.use(createActivityNotificationRouter({ requestSecurity: security, leagueActivityService: activity, notificationService: Object.fromEntries(['list', 'markAllRead', 'markBatchRead', 'markRead', 'deleteNotification', 'deleteAll'].map(k => [k, () => { throw Error('Unexpected notification call'); }])) }));
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));

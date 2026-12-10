@@ -7,6 +7,7 @@ const DAY_MS = 86400000;
 const OFFSET_MS = 8 * 60 * 60 * 1000;
 const ANALYTICS_DATABASE_ID = 1212239444;
 const RETENTION_DAYS = 365;
+const LEAGUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { CATEGORIES, isRefinedCategory, legacyCategory } = require("./pageCatalog");
 const PRODUCTS = Object.freeze(Object.keys(CATEGORIES));
 const BROWSER_METRICS = Object.freeze([
@@ -41,12 +42,15 @@ function validateAggregateInput(input) {
     return { metric: input.metric, value: 1 };
   }
   if (!input || typeof input !== "object" || Array.isArray(input) ||
-      Object.keys(input).sort().join(",") !== "activeSeconds,category,pageViews,product" ||
+      !["activeSeconds,category,pageViews,product", "activeSeconds,category,leagueId,pageViews,product"].includes(Object.keys(input).sort().join(",")) ||
       !PRODUCTS.includes(input.product) || !CATEGORIES[input.product].includes(input.category) ||
       !Number.isInteger(input.pageViews) || input.pageViews < 0 || input.pageViews > 1 ||
       !Number.isInteger(input.activeSeconds) || input.activeSeconds < 0 || input.activeSeconds > 60 ||
-      input.pageViews + input.activeSeconds === 0) throw invalid();
-  return { product: input.product, category: input.category, pageViews: input.pageViews, activeSeconds: input.activeSeconds };
+      input.pageViews + input.activeSeconds === 0 ||
+      (Object.hasOwn(input, "leagueId") && (typeof input.leagueId !== "string" || !LEAGUE_ID.test(input.leagueId) ||
+        !(input.product === "leago" || input.product === "shared" && ["games", "mr_boni", "tip_jar"].includes(input.category))))) throw invalid();
+  return { product: input.product, category: input.category, pageViews: input.pageViews, activeSeconds: input.activeSeconds,
+    ...(Object.hasOwn(input, "leagueId") ? { leagueId: input.leagueId } : {}) };
 }
 
 function dateAt(ms) {
@@ -105,12 +109,19 @@ function resolveAnalyticsPeriod(selection = 28, nowMs = Date.now()) {
     kind, value, calendarEndDate, today } };
 }
 
-function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccountTotals, readOperations = unavailableOperations, buildId = null } = {}) {
+function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccountTotals, readOperations = unavailableOperations, readLeagueDirectory = () => [], buildId = null } = {}) {
   if (typeof filename !== "string" || !filename || typeof clock !== "function" ||
       typeof readAccountTotals !== "function") throw new TypeError("Aggregate analytics requires isolated storage, clock and account-count reader.");
   const releaseBuild = typeof buildId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(buildId) ? buildId : null;
   let memory = null;
   let closed = false;
+  function leagueDirectory() {
+    const leagues = readLeagueDirectory();
+    if (!Array.isArray(leagues) || leagues.some(league => !league || typeof league.id !== "string" || !LEAGUE_ID.test(league.id) ||
+      typeof league.name !== "string" || !league.name.trim() || league.name.length > 120) ||
+      new Set(leagues.map(league => league.id)).size !== leagues.length) throw new Error("League choices are unavailable.");
+    return leagues.map(({ id, name }) => ({ id, name }));
+  }
 
   function verify(db, allowInitialize, startedOn) {
     const appId = db.prepare("PRAGMA application_id").get().application_id;
@@ -156,6 +167,23 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
     // Additive, lazy sidecar metadata only. Never initialize or migrate during a GET.
     db.exec("CREATE TABLE IF NOT EXISTS analytics_page_detail (id INTEGER PRIMARY KEY CHECK(id=1), started_on TEXT NOT NULL)");
     db.prepare("INSERT OR IGNORE INTO analytics_page_detail VALUES(1,?)").run(today);
+  }
+
+  function ensureLeagueDetail(db, today) {
+    // Forward-only aggregate attribution. Existing sitewide rows are never relabelled.
+    // This runs only inside collection writes, never during a read.
+    db.exec("CREATE TABLE IF NOT EXISTS analytics_league_detail (id INTEGER PRIMARY KEY CHECK(id=1), started_on TEXT NOT NULL)");
+    db.exec(`CREATE TABLE IF NOT EXISTS analytics_league_daily (day TEXT NOT NULL, league_id TEXT NOT NULL,
+      product TEXT NOT NULL, category TEXT NOT NULL, page_views INTEGER NOT NULL CHECK(page_views>=0),
+      active_seconds INTEGER NOT NULL CHECK(active_seconds>=0), PRIMARY KEY(day,league_id,product,category))`);
+    db.prepare("INSERT OR IGNORE INTO analytics_league_detail VALUES(1,?)").run(today);
+  }
+
+  function readLeagueDetailStart(db, today) {
+    if (!db || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='analytics_league_detail'").get()) return null;
+    const startedOn = db.prepare("SELECT started_on FROM analytics_league_detail WHERE id=1").get()?.started_on;
+    if (!validDate(startedOn) || startedOn > today) throw new Error("League measurement date is unavailable.");
+    return startedOn;
   }
 
   function readPageDetailStart(db, today) {
@@ -252,12 +280,14 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
     const now = clock();
     const today = dateAt(now);
     const block = TIME_BLOCKS[Math.floor(new Date(now - OFFSET_MS).getUTCHours() / 6)];
+    const leagues = values.some(value => value.leagueId) ? new Set(leagueDirectory().map(league => league.id)) : new Set();
     return withDatabase(true, db => {
       db.exec("BEGIN IMMEDIATE");
       try {
         verify(db, true, today);
         ensureExpansion(db, today);
         if (values.some(value => isRefinedCategory(value.product, value.category))) ensurePageDetail(db, today);
+        if (values.some(value => !value.metric)) ensureLeagueDetail(db, today);
         for (const value of values) {
           if (value.metric) {
             db.prepare("INSERT INTO analytics_metrics VALUES(?,?,?) ON CONFLICT(day,metric) DO UPDATE SET count=count+excluded.count")
@@ -268,6 +298,9 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
           VALUES(?,?,?,?,?) ON CONFLICT(day,product,category) DO UPDATE SET
           page_views=page_views+excluded.page_views, active_seconds=active_seconds+excluded.active_seconds`)
           .run(today, value.product, value.category, value.pageViews, value.activeSeconds);
+          db.prepare(`INSERT INTO analytics_league_daily VALUES(?,?,?,?,?,?) ON CONFLICT(day,league_id,product,category) DO UPDATE SET
+            page_views=page_views+excluded.page_views,active_seconds=active_seconds+excluded.active_seconds`)
+            .run(today, leagues.has(value.leagueId) ? value.leagueId : "", value.product, value.category, value.pageViews, value.activeSeconds);
           db.prepare(`INSERT INTO analytics_time_blocks VALUES(?,?,?,?) ON CONFLICT(day,block) DO UPDATE SET
             page_views=page_views+excluded.page_views,active_seconds=active_seconds+excluded.active_seconds`)
             .run(today, block, value.pageViews, value.activeSeconds);
@@ -277,6 +310,7 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
         for (const table of ["analytics_daily", "analytics_metrics", "analytics_time_blocks", "analytics_releases"]) {
           db.prepare("DELETE FROM " + table + " WHERE day<?").run(dateShift(today, 1 - RETENTION_DAYS));
         }
+        if (readLeagueDetailStart(db, today)) db.prepare("DELETE FROM analytics_league_daily WHERE day<?").run(dateShift(today, 1 - RETENTION_DAYS));
         db.exec("COMMIT");
       } catch (error) {
         db.exec("ROLLBACK");
@@ -287,16 +321,26 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
 
   function read(selection = 28, options = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options) ||
-        Object.keys(options).some(key => key !== "detail") ||
-        (Object.hasOwn(options, "detail") && options.detail !== "pages")) throw invalid();
+        Object.keys(options).some(key => !["detail", "leagueId"].includes(key)) ||
+        (Object.hasOwn(options, "detail") && options.detail !== "pages") ||
+        (Object.hasOwn(options, "leagueId") && (typeof options.leagueId !== "string" || options.leagueId !== "all" && !LEAGUE_ID.test(options.leagueId)))) throw invalid();
     const detailed = options.detail === "pages";
+    const includeLeagueScope = Object.hasOwn(options, "leagueId");
+    const selectedLeagueId = options.leagueId === "all" ? null : options.leagueId;
+    const leagues = includeLeagueScope ? leagueDirectory() : [];
+    if (selectedLeagueId && !leagues.some(league => league.id === selectedLeagueId)) throw invalid();
     const { period, today, retainedFrom } = resolveAnalyticsPeriod(selection, clock());
     const { days, startDate, endDate, previousStartDate } = period;
     const report = withDatabase(false, db => {
-      const startedOn = db ? verify(db, false) : null;
+      const siteStartedOn = db ? verify(db, false) : null;
+      const leagueStartedOn = readLeagueDetailStart(db, today);
+      const startedOn = selectedLeagueId ? leagueStartedOn : siteStartedOn;
       if (startedOn && startedOn > today) throw new Error("The analytics measurement date is unavailable.");
-      const rows = db ? db.prepare(`SELECT day,product,category,page_views,active_seconds FROM analytics_daily
-        WHERE day>=? AND day<=? ORDER BY day,product,category`).all(laterDate(previousStartDate, retainedFrom), endDate) : [];
+      const rows = selectedLeagueId
+        ? leagueStartedOn ? db.prepare(`SELECT day,product,category,page_views,active_seconds FROM analytics_league_daily
+          WHERE league_id=? AND day>=? AND day<=? ORDER BY day,product,category`).all(selectedLeagueId, laterDate(previousStartDate, retainedFrom), endDate) : []
+        : db ? db.prepare(`SELECT day,product,category,page_views,active_seconds FROM analytics_daily
+          WHERE day>=? AND day<=? ORDER BY day,product,category`).all(laterDate(previousStartDate, retainedFrom), endDate) : [];
       const totals = { pageViews: 0, activeSeconds: 0 };
       const previousTotals = { pageViews: 0, activeSeconds: 0 };
       const products = PRODUCTS.map(product => ({ product, pageViews: 0, activeSeconds: 0 }));
@@ -308,7 +352,7 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
         categories.map(category => [product + "/" + category, { product, category, pageViews: 0, activeSeconds: 0 }]))) : null;
       const dailyProducts = detailed ? daily.map(day => ({ date: day.date,
         products: PRODUCTS.map(product => ({ product, pageViews: 0, activeSeconds: 0 })) })) : null;
-      const detailStartedOn = detailed ? readPageDetailStart(db, today) : null;
+      const detailStartedOn = detailed ? selectedLeagueId ? leagueStartedOn : readPageDetailStart(db, today) : null;
       if (detailStartedOn && detailStartedOn < startedOn) throw new Error("Detailed page measurement date is unavailable.");
       function add(target, row) {
         target.pageViews = safeCount(target.pageViews + safeCount(row.page_views));
@@ -348,7 +392,9 @@ function createAggregateAnalyticsStore({ filename, clock = Date.now, readAccount
         pages: [...pages.values()].sort((a, b) => b.pageViews - a.pageViews || b.activeSeconds - a.activeSeconds ||
           a.product.localeCompare(b.product) || a.category.localeCompare(b.category)),
         daily,
-        ...(detailed ? { pageDetail: { startedOn: detailStartedOn, availableFrom: availableFrom(detailStartedOn, retainedFrom),
+        ...(detailed ? { ...(includeLeagueScope ? { leagueScope: { leagueId: selectedLeagueId || null, startedOn: leagueStartedOn,
+          availableFrom: availableFrom(leagueStartedOn, retainedFrom), leagues } } : {}),
+          pageDetail: { startedOn: detailStartedOn, availableFrom: availableFrom(detailStartedOn, retainedFrom),
           coverage: coverageFor(detailStartedOn, retainedFrom, startDate, endDate),
           rows: [...detailedPages.values()].sort((a, b) => b.pageViews - a.pageViews || b.activeSeconds - a.activeSeconds ||
             a.product.localeCompare(b.product) || a.category.localeCompare(b.category)),

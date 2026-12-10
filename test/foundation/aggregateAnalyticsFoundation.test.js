@@ -15,6 +15,8 @@ const NOW = Date.parse("2026-11-27T08:00:00Z");
 const ORIGIN = "https://hundo.example";
 const USER = "00000000-0000-4000-8000-000000000001";
 const INPUT = { product: "daily", category: "room", pageViews: 1, activeSeconds: 30 };
+const LEAGUES = [{ id: "00000000-0000-4000-8000-000000000101", name: "First league" },
+  { id: "00000000-0000-4000-8000-000000000102", name: "Second league" }];
 function fixture(t, options = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "hundo-aggregate-"));
   const filename = path.join(directory, "analytics.sqlite3");
@@ -82,13 +84,75 @@ test("storage combines counters into fixed daily categories without event histor
   assert.deepEqual(fs.readFileSync(filename), before, "GET reads do not write aggregate storage");
   databaseAt(filename, db => {
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(r => r.name),
-      ["analytics_daily", "analytics_expansion", "analytics_metadata", "analytics_metrics", "analytics_releases", "analytics_time_blocks"]);
+      ["analytics_daily", "analytics_expansion", "analytics_league_daily", "analytics_league_detail", "analytics_metadata", "analytics_metrics", "analytics_releases", "analytics_time_blocks"]);
     assert.deepEqual(db.prepare("PRAGMA table_info(analytics_daily)").all().map(r => r.name),
       ["day", "product", "category", "page_views", "active_seconds"]);
     assert.deepEqual(db.prepare("PRAGMA table_info(analytics_metadata)").all().map(r => r.name),
       ["id", "started_on"]);
     assert.equal(db.prepare("SELECT COUNT(*) n FROM analytics_daily").get().n, 2);
   });
+});
+
+test("league traffic follows the visited league and excludes unassigned Daily and shared activity", t => {
+  const { store, filename } = fixture(t, { readLeagueDirectory: () => LEAGUES });
+  const page = { product: "leago", category: "dashboard", pageViews: 1, activeSeconds: 10 };
+  store.record({ ...page, leagueId: LEAGUES[0].id });
+  store.record({ ...page, leagueId: LEAGUES[1].id });
+  store.record({ ...page, leagueId: LEAGUES[1].id });
+  store.record({ product: "shared", category: "games", pageViews: 1, activeSeconds: 5, leagueId: LEAGUES[0].id });
+  store.record(INPUT);
+  store.record({ product: "shared", category: "home", pageViews: 1, activeSeconds: 5 });
+  store.record({ ...page, leagueId: "00000000-0000-4000-8000-000000000999" });
+  const before = fs.readFileSync(filename);
+  const all = store.read(7, { detail: "pages", leagueId: "all" });
+  const legacyDetailed = store.read(7, { detail: "pages" });
+  assert.equal(Object.hasOwn(legacyDetailed, "leagueScope"), false);
+  assert.deepEqual(legacyDetailed, Object.fromEntries(Object.entries(all).filter(([key]) => key !== "leagueScope")));
+  const first = store.read(7, { detail: "pages", leagueId: LEAGUES[0].id });
+  const second = store.read(7, { detail: "pages", leagueId: LEAGUES[1].id });
+  assert.deepEqual(all.totals, { pageViews: 7, activeSeconds: 80 });
+  assert.deepEqual(first.totals, { pageViews: 2, activeSeconds: 15 });
+  assert.deepEqual(second.totals, { pageViews: 2, activeSeconds: 20 });
+  assert.equal(first.products.find(row => row.product === "daily").pageViews, 0);
+  assert.equal(first.pageDetail.rows.find(row => row.category === "dashboard").pageViews, 1);
+  assert.equal(first.pageDetail.dailyProducts.at(-1).products.find(row => row.product === "shared").pageViews, 1);
+  assert.deepEqual(first.leagueScope, { leagueId: LEAGUES[0].id, startedOn: "2026-11-27", availableFrom: "2026-11-27", leagues: LEAGUES });
+  assert.deepEqual(first.accounts, all.accounts, "account totals remain separate and sitewide");
+  assert.deepEqual(fs.readFileSync(filename), before, "scoped reads do not write storage");
+  databaseAt(filename, db => {
+    assert.deepEqual(db.prepare("SELECT DISTINCT league_id FROM analytics_league_daily ORDER BY league_id").all().map(row => row.league_id), ["", ...LEAGUES.map(row => row.id)]);
+    assert.deepEqual(db.prepare("PRAGMA table_info(analytics_league_daily)").all().map(row => row.name), ["day", "league_id", "product", "category", "page_views", "active_seconds"]);
+  });
+  for (const leagueId of ["private", [LEAGUES[0].id], USER]) assert.throws(() => store.read(7, { leagueId }), { code: "ANALYTICS_INPUT_INVALID" });
+  for (const input of [{ ...INPUT, leagueId: LEAGUES[0].id }, { ...page, leagueId: [LEAGUES[0].id] },
+    { ...page, leagueId: "private" }, { ...page, leagueId: LEAGUES[0].id, userId: USER }]) {
+    assert.throws(() => store.record(input), { code: "ANALYTICS_INPUT_INVALID" });
+  }
+});
+
+test("legacy totals are never reassigned to leagues and GET never creates league tables", t => {
+  const value = fixture(t, { readLeagueDirectory: () => LEAGUES });
+  databaseAt(value.filename, db => {
+    db.exec(`CREATE TABLE analytics_metadata(id INTEGER PRIMARY KEY,started_on TEXT);
+      CREATE TABLE analytics_daily(day TEXT,product TEXT,category TEXT,page_views INTEGER,active_seconds INTEGER,PRIMARY KEY(day,product,category));
+      PRAGMA application_id=1212239444; PRAGMA user_version=1;`);
+    db.prepare("INSERT INTO analytics_metadata VALUES(1,?)").run("2026-11-01");
+    db.prepare("INSERT INTO analytics_daily VALUES(?,?,?,?,?)").run("2026-11-26", "leago", "rosters", 8, 240);
+  });
+  const before = fs.readFileSync(value.filename);
+  assert.equal(value.store.read(7, { detail: "pages" }).totals.pageViews, 8);
+  const scoped = value.store.read(7, { detail: "pages", leagueId: LEAGUES[0].id });
+  assert.equal(scoped.measurement.coverage, "not_started");
+  assert.equal(scoped.leagueScope.startedOn, null);
+  assert.equal(scoped.totals.pageViews, 0);
+  assert.deepEqual(fs.readFileSync(value.filename), before);
+  value.store.record({ product: "leago", category: "dashboard", pageViews: 1, activeSeconds: 10, leagueId: LEAGUES[0].id });
+  assert.equal(value.store.read(7, { detail: "pages" }).totals.pageViews, 9);
+  const measured = value.store.read(7, { detail: "pages", leagueId: LEAGUES[0].id });
+  assert.equal(measured.totals.pageViews, 1);
+  assert.equal(measured.measurement.startedOn, "2026-11-27");
+  assert.equal(measured.measurement.coverage, "partial");
+  assert.equal(measured.daily.at(-2).pageViews, 0);
 });
 
 test("UTC-8 midnight controls aggregation and preceding equal-period totals", t => {
@@ -262,6 +326,23 @@ test("persistence failures return contained 503 responses without exposing error
   const errorEnvelope = await get.json();
   assert.match(errorEnvelope.error.requestId, /^[0-9a-f-]+$/);
   assert.equal(JSON.stringify(errorEnvelope).includes("private identifier"), false);
+});
+
+test("league report query is administrator-only and rejects duplicate or invalid league selectors", async t => {
+  const reads = [];
+  const value = await httpFixture(t, { storeOverride: { read(selection, options) { reads.push({ selection, options }); return { filtered: true }; } } });
+  const headers = { Origin: ORIGIN, Cookie: "session=valid" };
+  const url = value.base + "/api/v1/admin/analytics?days=7&detail=pages&league=" + LEAGUES[0].id;
+  const response = await fetch(url, { headers });
+  assert.equal(response.status, 200);
+  assert.deepEqual(reads, [{ selection: 7, options: { detail: "pages", leagueId: LEAGUES[0].id } }]);
+  assert.equal((await fetch(value.base + "/api/v1/admin/analytics?days=7&detail=pages&league=all", { headers })).status, 200);
+  assert.deepEqual(reads[1], { selection: 7, options: { detail: "pages", leagueId: "all" } });
+  assert.equal((await fetch(url + "&league=" + LEAGUES[1].id, { headers })).status, 400);
+  assert.equal((await fetch(value.base + "/api/v1/admin/analytics?league=private", { headers })).status, 400);
+  value.revokeAdmin();
+  assert.equal((await fetch(url, { headers })).status, 403);
+  assert.equal(reads.length, 2);
 });
 
 
@@ -445,6 +526,10 @@ test("detailed page reports are opt-in, zero-fill the bounded catalog and never 
   const legacy = f.store.read(28);
   const report = f.store.read(28, { detail: "pages" });
   assert.deepEqual(Object.keys(report).sort(), [...Object.keys(legacy), "pageDetail"].sort());
+  assert.equal(Object.hasOwn(report, "leagueScope"), false);
+  const optedIn = f.store.read(28, { detail: "pages", leagueId: "all" });
+  assert.deepEqual(optedIn.leagueScope, { leagueId: null, startedOn: null, availableFrom: null, leagues: [] });
+  assert.deepEqual(Object.fromEntries(Object.entries(optedIn).filter(([key]) => key !== "leagueScope")), report);
   assert.equal(report.pageDetail.startedOn, null);
   assert.equal(report.pageDetail.availableFrom, null);
   assert.equal(report.pageDetail.coverage, "not_started");

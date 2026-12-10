@@ -1,4 +1,5 @@
 const express = require("express");
+const { optionalIfMatch } = require("./createAuctionRouter");
 
 const SAFE_MESSAGES = Object.freeze({
   TRADE_AUTHORIZATION_DENIED: "Current trade authority is required.",
@@ -223,6 +224,21 @@ function createTradeRouter({
     }
   );
 
+  router.put("/api/v1/leagues/:leagueId/trades/:tradeId", requestSecurity.authenticateUnsafe,
+    async (request, response) => {
+      const precondition = optionalIfMatch(request);
+      if (!precondition.valid) return failure(request, response, 400, "TRADE_INPUT_INVALID");
+      if (precondition.version === null) return failure(request, response, 412, "TRADE_PRECONDITION_FAILED");
+      try {
+        return success(request, response, 200, await tradeCreationService.edit({
+          leagueId: request.params.leagueId, tradeId: request.params.tradeId,
+          input: request.body, expectedVersion: precondition.version,
+          idempotencyKey: request.get("idempotency-key"),
+          authenticated: requestSecurity.getAuthenticatedSession(request),
+        }));
+      } catch (caught) { return mapError(request, response, caught); }
+    });
+
   router.get(
     "/api/v1/leagues/:leagueId/trades/:tradeId",
     requestSecurity.authenticateBootstrap,
@@ -265,12 +281,15 @@ function createTradeRouter({
     requestSecurity.authenticateUnsafe,
     requireResponseBody,
     async (request, response) => {
+      const precondition = optionalIfMatch(request);
+      if (!precondition.valid) return failure(request, response, 400, "TRADE_INPUT_INVALID");
       try {
         return success(
           request,
           response,
           200,
           await tradeAcceptanceService.accept({
+            ...(precondition.version === null ? {} : { expectedVersion: precondition.version }),
             leagueId: request.params.leagueId,
             input: { tradeId: request.params.tradeId, ...responseTeam(request.body) },
             idempotencyKey: request.get("idempotency-key"),

@@ -6,7 +6,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { Worker } = require("node:worker_threads");
 const { createDailyStore } = require("../../src/daily/createDailyStore");
 const { createDailyService } = require("../../src/daily/createDailyService");
-const { ROOM_COLOURS } = require("../../src/daily/dailyRoomIdentity");
+const { ROOM_COLOURS, RAPID_ROOM_EMOJIS, CLASSIC_ROOM_EMOJIS, defaultRoomName } = require("../../src/daily/dailyRoomIdentity");
 const { auctionEnd, roomView, scoreRoom, settleUncontested, placeBid } = require("../../src/daily/dailyRoom");
 const minute = 60000, start = Date.parse("2026-12-02T20:00:00Z");
 const host = { id: "host", name: "Graemo" }, guest = { id: "guest", name: "Guest" };
@@ -127,23 +127,80 @@ test("losing reservations that expire first cannot hide later competition for an
 test("colors cycle all twelve; names are atomic, per creator/day, retry-safe and persistent", t => {
   const f = fixture(t, "standard", { file: true });
   const views = [f.room];
-  for (let index = 1; index < 25; index++) views.push(f.store.createRoom({ ...f.input, name: "Preview", nameIsDefault: true, requestId: "r-" + index }));
+  for (let index = 1; index < 25; index++) views.push(f.store.createRoom({ ...f.input, name: "Preview ☕", nameIsDefault: true, requestId: "r-" + index }));
   assert.deepEqual(views.slice(0, 12).map(room => room.outlineColour), ROOM_COLOURS);
   assert.deepEqual(views.slice(12, 24).map(room => room.outlineColour), ROOM_COLOURS);
   assert.equal(views[24].outlineColour, ROOM_COLOURS[0]);
-  assert.equal(views[1].name, "Graemo's 2nd Room ☕");
-  assert.equal(views[10].name, "Graemo's 11th Room ☕");
-  assert.equal(views[21].name, "Graemo's 22nd Room ☕");
-  assert.equal(f.store.createRoom({ ...f.input, name: "Stale suggestion", nameIsDefault: true, requestId: "r-1" }).id, views[1].id);
+  assert.equal(views[1].name, "Graemo's Wednesday 2nd Room ☕");
+  assert.equal(views[10].name, "Graemo's Wednesday 11th Room ☕");
+  assert.equal(views[21].name, "Graemo's Wednesday 22nd Room ☕");
+  const classicReplay = f.store.createRoom({ ...f.input, name: "Stale suggestion 🍺", nameIsDefault: true, requestId: "r-1" });
+  assert.equal(classicReplay.id, views[1].id);
+  assert.equal(classicReplay.name, views[1].name);
   assert.equal(f.store.creationDefaults({ actor: host }).ordinal, 26);
   assert.equal(f.store.creationDefaults({ actor: guest }).ordinal, 1);
-  const other = f.store.createRoom({ ...f.input, actor: guest, auctionFormat: "rapid", nameIsDefault: true });
-  assert.equal(other.name, "Guest's Room ⚡");
+  const rapidInput = { ...f.input, actor: guest, auctionFormat: "rapid", nameIsDefault: true, requestId: "rapid-first" };
+  const other = f.store.createRoom({ ...rapidInput, name: "Someone else's 999th Room 🏎️ " });
+  assert.equal(other.name, "Guest's Room 🏎️", "only the approved emoji comes from the preview");
+  const replay = f.store.createRoom({ ...rapidInput, name: "New preview 🚀" });
+  assert.equal(replay.id, other.id);
+  assert.equal(replay.name, other.name, "retries retain the saved name even if the preview changes");
+  const rapidRooms = RAPID_ROOM_EMOJIS.map((emoji, index) => f.store.createRoom({ ...rapidInput,
+    name: "Preview " + emoji + " ", requestId: "rapid-" + index }));
+  assert.deepEqual(rapidRooms.map(room => room.name), RAPID_ROOM_EMOJIS.map((emoji, index) => "Guest's " + (index + 2) + ({ 2: "nd", 3: "rd" }[index + 2] || "th") + " Room " + emoji));
+  for (const [index, name] of ["Old preview", "Preview 🍔", "Preview 🚀 extra", "Preview🚀"].entries()) {
+    const generated = f.store.createRoom({ ...rapidInput, name, requestId: "rapid-fallback-" + index });
+    assert.ok(generated.name.startsWith("Guest's "));
+    assert.ok(RAPID_ROOM_EMOJIS.some(emoji => generated.name.endsWith(" Room " + emoji)), "invalid preview suffixes fall back to the approved pool");
+  }
+  const custom = f.store.createRoom({ ...rapidInput, name: "My custom name 🍔", nameIsDefault: false, requestId: "rapid-custom" });
+  assert.equal(custom.name, "My custom name 🍔");
   const reopened = createDailyStore({ filename: f.filename, clock: () => start - 1, existingOnly: true });
-  try { assert.equal(reopened.getRoom({ actor: guest, roomId: other.id }).outlineColour, other.outlineColour); }
+  try {
+    const saved = reopened.getRoom({ actor: guest, roomId: other.id });
+    assert.equal(saved.outlineColour, other.outlineColour);
+    assert.equal(saved.name, other.name);
+    for (const room of rapidRooms) assert.equal(reopened.getRoom({ actor: guest, roomId: room.id }).name, room.name);
+    assert.equal(reopened.getRoom({ actor: host, roomId: views[1].id }).name, views[1].name);
+    assert.equal(reopened.getRoom({ actor: host, roomId: f.room.id }).name, "Room", "existing room names remain unchanged");
+  }
   finally { reopened.close(); }
   f.at(start + 24 * 60 * minute);
   assert.equal(f.store.creationDefaults({ actor: host }).ordinal, 1);
+});
+
+test("Classic names preserve approved food emojis and use Vancouver weekdays within the length limit", () => {
+  assert.equal(CLASSIC_ROOM_EMOJIS.length, 124);
+  assert.equal(new Set(CLASSIC_ROOM_EMOJIS).size, 124);
+  for (const emoji of CLASSIC_ROOM_EMOJIS) {
+    assert.equal(defaultRoomName("Graemo", 1, "standard", "Preview " + emoji, start), "Graemo's Wednesday Room " + emoji);
+  }
+  for (const preview of ["Preview", "Preview 🦀", "Preview 🍄", "Preview 🥄", "Preview 🍺 extra", "Preview🍺"]) {
+    const name = defaultRoomName("Graemo", 1, "standard", preview, start);
+    assert.ok(CLASSIC_ROOM_EMOJIS.some(emoji => name === "Graemo's Wednesday Room " + emoji));
+  }
+  assert.equal(defaultRoomName("Graemo", 1, "standard", "Preview 🍺", "2026-12-03T06:59:59Z"), "Graemo's Wednesday Room 🍺");
+  assert.equal(defaultRoomName("Graemo", 1, "standard", "Preview 🍺", "2026-12-03T07:00:00Z"), "Graemo's Thursday Room 🍺");
+  for (const value of [undefined, null, "invalid", NaN, Infinity, 1e20]) {
+    assert.equal(defaultRoomName("Graemo", 1, "standard", "Preview 🍺", value), "Graemo's Room 🍺");
+  }
+  const long = defaultRoomName("A".repeat(100), 22, "standard", "Preview 🍄‍🟫", start);
+  assert.equal(long.length, 60);
+  assert.ok(long.endsWith("'s Wednesday 22nd Room 🍄‍🟫"));
+});
+
+test("Classic creation names use the auction day rather than creation or slate day", t => {
+  const f = fixture(t);
+  f.at(start - 24 * 60 * minute); // Tuesday creation, Wednesday auction, Thursday slate.
+  const thursdaySlate = { ...slate, date: "2026-12-03", firstGameAt: start + 24 * 60 * minute };
+  const scheduled = f.store.createRoom({ ...f.input, slate: thursdaySlate, name: "Forged Tuesday Room 🍺", nameIsDefault: true });
+  assert.equal(scheduled.name, "Graemo's Wednesday Room 🍺");
+  const fallback = f.store.createRoom({ ...f.input, scheduledStartsAt: undefined,
+    slate: { ...thursdaySlate, firstGameAt: Date.parse("2026-12-03T07:15:00Z") }, name: "Preview 🌭", nameIsDefault: true });
+  assert.equal(fallback.name, "Graemo's Wednesday 2nd Room 🌭", "the default start is Wednesday 23:45, before Thursday's puck drop");
+  const practice = f.store.createRoom({ ...f.input, mode: "practice", scheduledStartsAt: undefined,
+    slate: { ...slate, date: "2026-12-01" }, name: "Preview 🧋", nameIsDefault: true });
+  assert.equal(practice.name, "Graemo's Tuesday 3rd Room 🧋", "practice uses its immediate auction start");
 });
 
 test("creation-default reads do not initialize a missing store", async t => {

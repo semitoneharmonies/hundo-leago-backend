@@ -16,15 +16,18 @@ function fixture(t) {
   database.exec(
     "CREATE TABLE users(id TEXT PRIMARY KEY,display_name TEXT,display_name_normalized TEXT,email_display TEXT,email_normalized TEXT,status TEXT,created_at_ms INTEGER,private_value TEXT);" +
     "CREATE TABLE leagues(id TEXT PRIMARY KEY,name TEXT,name_normalized TEXT,status TEXT);" +
-    "CREATE TABLE league_memberships(user_id TEXT,league_id TEXT,status TEXT,ended_at_ms INTEGER);" +
+    "CREATE TABLE league_memberships(user_id TEXT,league_id TEXT,status TEXT,ended_at_ms INTEGER,id TEXT,permission_category TEXT DEFAULT 'member');" +
+    "CREATE TABLE platform_roles(user_id TEXT,role TEXT,status TEXT,ended_at_ms INTEGER);" +
+    "CREATE TABLE teams(id TEXT,league_id TEXT,status TEXT);" +
+    "CREATE TABLE team_manager_assignments(membership_id TEXT,user_id TEXT,league_id TEXT,team_id TEXT,status TEXT,ended_at_ms INTEGER,accepted_at_ms INTEGER);" +
     "CREATE UNIQUE INDEX current_membership ON league_memberships(user_id,league_id) WHERE status='active';"
   );
   const user = (number, name, status = "active", createdAtMs = 1_700_000_000_000 + number) => database.prepare("INSERT INTO users VALUES(?,?,?,?,?,?,?,?)")
     .run(id(number), name, name.toLowerCase(), name.toLowerCase().replaceAll(" ", "") + "@example.test", name.toLowerCase().replaceAll(" ", "") + "@example.test", status, createdAtMs, "PRIVATE_CREDENTIAL");
   const league = (number, name, status = "active") => database.prepare("INSERT INTO leagues VALUES(?,?,?,?)")
     .run(id(number), name, name.toLowerCase(), status);
-  const membership = (userNumber, leagueNumber, status = "active", endedAt = null) => database.prepare("INSERT INTO league_memberships VALUES(?,?,?,?)")
-    .run(id(userNumber), id(leagueNumber), status, endedAt);
+  const membership = (userNumber, leagueNumber, status = "active", endedAt = null) => database.prepare("INSERT INTO league_memberships(user_id,league_id,status,ended_at_ms,id) VALUES(?,?,?,?,?)")
+    .run(id(userNumber), id(leagueNumber), status, endedAt, userNumber + "-" + leagueNumber);
   return { database, user, league, membership, reader: createSqliteAdminAccountDirectoryReader({ database }) };
 }
 
@@ -125,6 +128,31 @@ test("directory read failures return a contained no-store response without priva
   const f=await httpFixture(t,{failRead:true});const response=await fetch(f.url,{headers:f.headers});
   assert.equal(response.status,503);assert.equal(response.headers.get("cache-control"),"no-store");const data=await response.json();
   assert.equal(data.error.code,"ACCOUNT_DIRECTORY_UNAVAILABLE");assert.match(data.error.requestId,/^[0-9a-f-]+$/);assert.equal(JSON.stringify(data).includes("PRIVATE_EMAIL"),false);
+});
+
+test("directory excludes removed managers and administrator-only access without changing authorization records", t => {
+  const f = fixture(t);
+  for (const [number, name] of [[1,"Removed"],[2,"Current"],[3,"Admin"],[4,"Commissioner"],[5,"Standalone"],[6,"Admin player"]]) {
+    f.user(number,name); f.league(10 + number,name + " league"); f.membership(number,10 + number);
+    f.database.prepare("INSERT INTO teams VALUES(?,?,?)").run(id(100 + number),id(10 + number),"active");
+  }
+  const assignment = (user,status,end,accepted = 10) => f.database.prepare("INSERT INTO team_manager_assignments VALUES(?,?,?,?,?,?,?)")
+    .run(user + "-" + (10 + user),id(user),id(10 + user),id(100 + user),status,end,accepted);
+  assignment(1,"ended",20);
+  assignment(2,"ended",20); assignment(2,"accepted",null);
+  assignment(4,"ended",20);
+  assignment(6,"accepted",null);
+  f.database.prepare("UPDATE league_memberships SET permission_category='commissioner' WHERE user_id=?").run(id(4));
+  for (const user of [3,6]) f.database.prepare("INSERT INTO platform_roles VALUES(?,?,?,?)").run(id(user),"platform_administrator","active",null);
+  const before = f.database.serialize();
+  f.database.pragma("query_only=ON");
+  const data = f.reader.read({sort:"league"});
+  const byName = new Map(data.accounts.map(account => [account.username,account.leagues]));
+  assert.deepEqual(byName.get("Removed"),[]);
+  assert.deepEqual(byName.get("Admin"),[]);
+  for (const name of ["Current","Commissioner","Standalone","Admin player"]) assert.equal(byName.get(name).length,1,name);
+  assert.deepEqual(data.accounts.slice(-2).map(account=>account.username),["Admin","Removed"]);
+  assert.deepEqual(f.database.serialize(),before,"directory reads must not end memberships or alter administrator access");
 });
 
 test("directory sorts creation time across all pages before limiting results", t => {

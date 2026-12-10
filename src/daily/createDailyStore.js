@@ -1,7 +1,7 @@
 "use strict";
 
 const { createHash, randomUUID } = require("node:crypto");
-const { MINUTE, MINUTE_FLOOR_VERSION, auctionStart, auctionEnd, earlyClosureAt, insufficientParticipationAt, voidInsufficientParticipation, settleUncontested, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom } = require("./dailyRoom");
+const { MINUTE, MINUTE_FLOOR_VERSION, auctionStart, auctionEnd, earlyClosureAt, insufficientParticipationAt, voidInsufficientParticipation, projectAuctionParticipants, removeNonparticipants, settleUncontested, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom } = require("./dailyRoom");
 const { ROOM_COLOURS, defaultRoomName } = require("./dailyRoomIdentity");
 const { vancouverDate } = require("./vancouverDate");
 const { validatedScoringDetails } = require("./dailyScoring");
@@ -433,7 +433,8 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       const rate = capBonusBasisPoints(requestedRate, capSavingsBonus);
       const creation = creationDefaults({ actor }, now);
       const colourSequence = db.prepare("SELECT COALESCE(MAX(json_extract(info,'$.colourSequence')),-1)+1 AS next FROM rooms").get().next;
-      const info = { id: randomUUID(), name: nameIsDefault ? defaultRoomName(actor.name, creation.ordinal, auctionFormat) : name.trim(),
+      const namingAuctionAt = mode === "practice" ? now : scheduledStartsAt ?? slate.firstGameAt - auctionRules({ auctionFormat }).minutes * MINUTE;
+      const info = { id: randomUUID(), name: nameIsDefault ? defaultRoomName(actor.name, creation.ordinal, auctionFormat, name, namingAuctionAt) : name.trim(),
         nameIsDefault, creationDate: creation.date, creationOrdinal: creation.ordinal, colourSequence,
         outlineColour: ROOM_COLOURS[colourSequence % ROOM_COLOURS.length], capacity, commissionerId: actor.id, date: slate.date,
         biddingVersion: MINUTE_FLOOR_VERSION,
@@ -475,6 +476,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
         reject(403, "DAILY_CLOSE_FORBIDDEN", "Only an admin or the commissioner of a completed room can close it.");
       }
       if (room.closed) return;
+      removeNonparticipants(room, now);
       voidInsufficientParticipation(room, now);
       room.closed = true;
       room.closedAt = now;
@@ -583,7 +585,9 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       const now = clock(), changed = [];
       for (const row of db.prepare("SELECT * FROM rooms WHERE closed=0 AND ended=0").all()) {
         const room = fromRow(row);
-        if (voidInsufficientParticipation(room, now)) { save(row, room); changed.push(room.id); }
+        const removed = removeNonparticipants(room, now);
+        const voided = voidInsufficientParticipation(room, now);
+        if (removed || voided) { save(row, room); changed.push(room.id); }
       }
       return changed;
     });
@@ -611,6 +615,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       const row = findRoom(roomId);
       const room = fromRow(row);
       if (room.closed || room.void) return;
+      removeNonparticipants(room, clock());
       if (voidInsufficientParticipation(room, clock())) { save(row, room); return; }
       if (room.finished || hydrateStatsOnly) {
         if (insufficientParticipationAt(room, clock()) !== null) return;
@@ -758,7 +763,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     captureAnalyticsStarts, voidInsufficientParticipationRooms, getNotificationSettings, updateNotificationSettings, isPushNotificationEnabled, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
     listRooms: ({ actor } = {}) => {
       const comments = winnerComments();
-      const rooms = visibleRows.all().map(fromRow), names = namesFor(rooms);
+      const rooms = visibleRows.all().map(row => projectAuctionParticipants(fromRow(row), clock())), names = namesFor(rooms);
       return rooms.map(room => ({ ...summary(comments.project(room), actor, clock()),
         members: room.members.map(({ id, name }) => ({ id, name: names.get(id) || name })) }));
     },

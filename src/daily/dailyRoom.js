@@ -40,6 +40,8 @@ function requireActor(actor) {
 }
 
 function earlyClosureAt(room, now) {
+  // Removing nonparticipants cannot retroactively move the auction's close.
+  if (Number.isSafeInteger(room.participationClosedAt)) return room.participationClosedAt;
   if (Number.isSafeInteger(room.earlyClosureAt)) return room.earlyClosureAt;
   if (!room.members.length || !room.lots?.length) return null;
   const signed = new Map(room.members.map(({ id }) => [id, { count: 0, spent: 0 }]));
@@ -83,6 +85,7 @@ function phase(room, now) {
 }
 
 function summary(room, actor, now) {
+  room = projectAuctionParticipants(room, now);
   const currentPhase = phase(room, now);
   const insufficient = insufficientParticipationAt(room, now) !== null;
   return {
@@ -94,7 +97,7 @@ function summary(room, actor, now) {
     scoringVersion: room.scoringVersion ?? CLASSIC_VERSION, capBonusRatePercent: capBonusRatePercent(room),
     allowSpectatorChat: room.allowSpectatorChat === true,
     joined: room.members.some((member) => member.id === actor?.id),
-    commissionerId: room.commissionerId, commissionerName: room.members.find(member => member.id === room.commissionerId)?.name ?? null,
+    commissionerId: room.commissionerId, commissionerName: [...room.members, ...(room.nonparticipants || [])].find(member => member.id === room.commissionerId)?.name ?? null,
     date: room.date, firstGameAt: iso(room.firstGameAt),
     mode: room.mode ?? "scheduled", auctionStartsAt: iso(auctionStart(room)),
     auctionEndsAt: iso(Math.min(auctionEnd(room), earlyClosureAt(room, now) ?? Infinity)), phase: currentPhase,
@@ -111,11 +114,39 @@ function winningBid(lot) {
   return lot.bids.reduce((winner, bid) => bid.amount > winner.amount ? bid : winner);
 }
 
+function projectAuctionParticipants(room, now) {
+  // Historical results stay intact. Only an auction reaching its close can
+  // remove a joined manager, after every pending award is known.
+  if (room.finished || room.closed || room.void) return room;
+  // Scheduled rooms which were already solo at the start never had an auction
+  // to finish. Preserve their existing start-time cancellation and audit data.
+  if (room.mode !== "practice" && !Number.isSafeInteger(room.participationClosedAt) &&
+      new Set(room.members.map(member => member.id)).size < 2) return room;
+  const end = Math.min(auctionEnd(room), earlyClosureAt(room, now) ?? Infinity);
+  if (now < end || room.lots.some(lot => lotEnd(room, lot) > now)) return room;
+  const funded = new Set(room.lots.filter(lot => lot.bids.length)
+    .map(winningBid).filter(bid => bid.amount > 0).map(bid => bid.userId));
+  const removed = room.members.filter(member => !funded.has(member.id));
+  if (!removed.length) return room;
+  return { ...room, members: room.members.filter(member => funded.has(member.id)),
+    nonparticipants: [...(room.nonparticipants || []), ...removed], participationClosedAt: end };
+}
+
+function removeNonparticipants(room, now) {
+  const projected = projectAuctionParticipants(room, now);
+  if (projected === room) return false;
+  room.members = projected.members;
+  // Preserve the former membership as internal audit data, not as competitors.
+  room.nonparticipants = projected.nonparticipants;
+  room.participationClosedAt = projected.participationClosedAt;
+  return true;
+}
+
 function insufficientParticipationAt(room, now) {
   if (room.void || (room.closed && !room.finished)) return null;
   // Practice remains usable immediately after creation. Scheduled rooms must
   // have competition at the start; a late join cannot revive a solo room.
-  if (!room.finished && room.mode !== "practice" && now >= auctionStart(room) &&
+  if (!room.finished && !Number.isSafeInteger(room.participationClosedAt) && room.mode !== "practice" && now >= auctionStart(room) &&
       new Set(room.members.map(member => member.id)).size < 2) return auctionStart(room);
   const end = Math.min(auctionEnd(room), earlyClosureAt(room, now) ?? Infinity);
   // A manager can still join or win a pending lot until every auction has ended.
@@ -230,6 +261,7 @@ function settleUncontested(room, slate, now) {
 }
 
 function roomView(room, slate, actor, now) {
+  room = projectAuctionParticipants(room, now);
   const detail = { ...summary(room, actor, now), rules: { ...RULES, lotSeconds: auctionRules(room).seconds }, scoringCategories };
   // A closed room's display must not continue increasing after its last legal bid.
   const minimumTime = Math.min(now, Date.parse(detail.auctionEndsAt) - 1,
@@ -326,6 +358,7 @@ function scoreRoom(room, pointsByPlayerId, final, voided, now) {
       if (end < lot.endsAt) { lot.scheduledEndsAt ??= lot.endsAt; lot.endsAt = end; }
     }
   }
+  removeNonparticipants(room, now);
   if (voidInsufficientParticipation(room, now)) return;
   if (phase(room, now) !== "locked") return;
   if (final && voided) {
@@ -360,4 +393,4 @@ function scoreRoom(room, pointsByPlayerId, final, voided, now) {
   }
 }
 
-module.exports = { MINUTE, MINUTE_FLOOR_VERSION, ROSTER_SIZE, auctionStart, auctionEnd, earlyClosureAt, insufficientParticipationAt, voidInsufficientParticipation, settleUncontested, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom };
+module.exports = { MINUTE, MINUTE_FLOOR_VERSION, ROSTER_SIZE, auctionStart, auctionEnd, earlyClosureAt, insufficientParticipationAt, voidInsufficientParticipation, projectAuctionParticipants, removeNonparticipants, settleUncontested, reject, requireActor, phase, summary, roomView, placeBid, scoreRoom };

@@ -1,12 +1,21 @@
 "use strict";
 
+// Directory affiliation is separate from authorization: removing a team manager
+// can leave a membership available for history, and administrators retain access.
+const CURRENT_AFFILIATION = "membership.status='active' AND membership.ended_at_ms IS NULL AND league.status<>'deleted' AND (" +
+  "EXISTS (SELECT 1 FROM team_manager_assignments assignment JOIN teams team ON team.id=assignment.team_id AND team.league_id=assignment.league_id " +
+  "WHERE assignment.league_id=membership.league_id AND assignment.membership_id=membership.id AND assignment.user_id=membership.user_id " +
+  "AND assignment.status='accepted' AND assignment.ended_at_ms IS NULL AND team.status<>'erased') OR (" +
+  "NOT EXISTS (SELECT 1 FROM platform_roles role WHERE role.user_id=membership.user_id AND role.role='platform_administrator' AND role.status='active' AND role.ended_at_ms IS NULL) " +
+  "AND (membership.permission_category='commissioner' OR NOT EXISTS (SELECT 1 FROM team_manager_assignments prior " +
+  "WHERE prior.league_id=membership.league_id AND prior.membership_id=membership.id AND prior.user_id=membership.user_id AND prior.accepted_at_ms IS NOT NULL))))";
 const SORT_EXPRESSIONS = Object.freeze({
   username: "users.display_name_normalized",
   email: "users.email_normalized",
   createdAt: "users.created_at_ms",
   league: "(SELECT MIN(league.name_normalized) FROM league_memberships AS membership " +
     "JOIN leagues AS league ON league.id=membership.league_id WHERE membership.user_id=users.id " +
-    "AND membership.status='active' AND membership.ended_at_ms IS NULL AND league.status<>'deleted')",
+    "AND " + CURRENT_AFFILIATION + ")",
   status: "CASE users.status WHEN 'active' THEN 'active' WHEN 'pending_credential_setup' THEN 'awaiting password setup' " +
     "WHEN 'pending_verification' THEN 'awaiting verification' WHEN 'deactivated' THEN 'deactivated' ELSE 'disabled' END",
 });
@@ -42,7 +51,7 @@ function createSqliteAdminAccountDirectoryReader({ database } = {}) {
           "SELECT membership.user_id, league.id, league.name FROM league_memberships AS membership " +
           "JOIN leagues AS league ON league.id=membership.league_id " +
           "JOIN (" + pageSql + ") AS page ON page.id=membership.user_id " +
-          "WHERE membership.status='active' AND membership.ended_at_ms IS NULL AND league.status<>'deleted' " +
+          "WHERE " + CURRENT_AFFILIATION + " " +
           "ORDER BY league.name_normalized ASC, league.id ASC"
         ),
       });

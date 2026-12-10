@@ -5,6 +5,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { describe, test } = require("node:test");
 
+test("sender editing of pending proposals", async (t) => {
+  await require("../helpers/senderTradeEditFlow").runSenderTradeEditFlow(t, {
+    createRuntime, IDS, NOW_MS, authenticated, ordinaryCreationInput, sourceState, uuid,
+  });
+});
+
 test("pooled dead-cap trade services", async (t) => {
   await require("../helpers/deadCapTradeFlow").runDeadCapTradeFlow(t, {
     createRuntime, IDS, authenticated, create, preview, accept, recoveryPreview, reverseTrade, uuid,

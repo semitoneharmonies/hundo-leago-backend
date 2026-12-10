@@ -235,7 +235,10 @@ function createAcceptTradeProposalService({
   assertMethod(clock, "nowMs", "a clock");
   assertMethod(secureRandom, "id", "secure identifiers");
 
-  async function accept({ leagueId, input, idempotencyKey, authenticated } = {}) {
+  async function accept({ leagueId, input, idempotencyKey, authenticated, expectedVersion } = {}) {
+    if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+      throw new TradeExecutionPolicyError(TRADE_EXECUTION_CODES.versionConflict);
+    }
     const body = validateTradeExecutionInput(input);
     leagueAuthorization.requireActiveMembership(authenticated, leagueId);
     const proposal = repository.findLifecycleParticipants({
@@ -263,7 +266,7 @@ function createAcceptTradeProposalService({
         seasonId: proposal.season_id,
         proposingTeamId: proposal.proposing_team_id,
         receivingTeamId: proposal.receiving_team_id,
-        expectedVersion: proposal.version,
+        expectedVersion: expectedVersion ?? proposal.version,
         actorUserId: actor.actorUserId,
         actorMembershipId: actor.membershipId,
         actorAuthority: actor.authority,
@@ -271,7 +274,7 @@ function createAcceptTradeProposalService({
         effectiveDeadlineAtMs: proposal.effective_deadline_at_ms,
         idempotencyKey: canonicalIdempotencyKey(idempotencyKey),
         idempotencyExpiresAtMs: occurredAtMs + IDEMPOTENCY_LIFETIME_MS,
-      });
+      }, { clientVersionProvided: expectedVersion !== undefined });
     if (result.participantResponse || result.trade.status === "awaiting_commissioner_approval") {
       return projectResult(
         result,

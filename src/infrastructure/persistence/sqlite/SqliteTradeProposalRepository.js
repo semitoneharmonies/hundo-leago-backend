@@ -2276,6 +2276,107 @@ function createSqliteTradeProposalRepository({
     });
   }
 
+  function senderEditProjection(input) {
+    const row = database.prepare(`SELECT COUNT(*) AS editCount, MAX(occurred_at_ms) AS lastEditedAtMs
+      FROM trade_events WHERE league_id = @leagueId AND trade_id = @tradeId AND event_type = 'proposal_edited'`).get(input);
+    return row.editCount ? { senderEdit: Object.freeze(row) } : {};
+  }
+
+  function publicEditMetadata(metadata) {
+    const { revisionResult, idempotencyRequestId, previousAssets, assets, ...visible } = metadata;
+    return Object.freeze(visible);
+  }
+
+  function editAggregate(event, replayed) {
+    const metadata = JSON.parse(event.metadata_json);
+    return Object.freeze({ ...metadata.revisionResult, replayed,
+      event: Object.freeze({ ...event, metadata: publicEditMetadata(metadata) }) });
+  }
+
+  const editTransaction = database.transaction((rawCommand, expectedVersion) => {
+    const command = { ...validateTradeProposalCreationCommand(rawCommand),
+      operation: `trade.edit:${rawCommand.tradeId}`, expectedVersion };
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.versionConflict);
+    }
+    const requestHash = crypto.createHash("sha256")
+      .update(`${createRequestHash(command)}:${command.tradeId}:${expectedVersion}`).digest("hex");
+    const existing = unique(findIdempotencyStatement, command, "A trade edit idempotency key was not unique.");
+    if (existing) {
+      if (existing.request_hash !== requestHash || existing.status !== "completed" ||
+          existing.result_type !== "trade" || existing.result_id !== command.tradeId) {
+        policyFail(TRADE_ASSET_CODES.idempotencyConflict);
+      }
+      const event = database.prepare(`SELECT * FROM trade_events WHERE league_id = @leagueId
+        AND trade_id = @tradeId AND event_type = 'proposal_edited'
+        AND json_extract(metadata_json, '$.idempotencyRequestId') = @requestId`).get({ ...command, requestId: existing.id });
+      if (!event) throw repositoryError(REPOSITORY_ERROR_CODES.schemaIncompatible, "The saved trade edit is incomplete.");
+      return editAggregate(event, true);
+    }
+    const original = unique(findTradeStatement, command, "The edited trade was not unique.");
+    if (!original) throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.notFound);
+    if (original.proposing_user_id !== command.actorUserId) {
+      throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.roleDenied);
+    }
+    const existingTeams = participants.ids({ ...command, proposingTeamId: original.proposing_team_id,
+      receivingTeamId: original.receiving_team_id });
+    const requestedTeams = command.participantTeamIds || [command.proposingTeamId, command.receivingTeamId];
+    if (original.proposing_team_id !== command.proposingTeamId || original.receiving_team_id !== command.receivingTeamId ||
+        original.season_id !== command.seasonId || existingTeams.length !== requestedTeams.length ||
+        existingTeams.some((id, index) => id !== requestedTeams[index])) {
+      throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.stateInvalid);
+    }
+    if (original.projected_status !== "proposed" || original.proposal_model_version !== 2 ||
+        participants.list(command).some(p => p.team_id !== original.proposing_team_id && p.decision !== "pending")) {
+      throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.notPending);
+    }
+    if (original.version !== expectedVersion) throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.versionConflict);
+    if (!Number.isSafeInteger(original.effective_deadline_at_ms) || command.createdAtMs >= original.effective_deadline_at_ms ||
+        command.createdAtMs >= original.expires_at_ms || command.createdAtMs < original.updated_at_ms) {
+      throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.windowClosed);
+    }
+    assertNewTradeProposalAssetTypes(command.assets);
+    assertNewTradeProposalCreationAuthority(command);
+    const context = loadFoundationState(command);
+    assertTradeProposalFoundationState({ command, context });
+    for (const receivingTeamId of requestedTeams.slice(2)) {
+      const participantCommand = { ...command, receivingTeamId };
+      assertTradeProposalFoundationState({ command: participantCommand, context: loadFoundationState(participantCommand) });
+    }
+    const assets = snapshotAssets(command);
+    const before = aggregate({ ...command, replayed: false });
+    const publicAssets = values => values.map(asset => ({ id: asset.id, type: asset.asset_type,
+      sourceTeamId: asset.source_team_id, destinationTeamId: asset.destination_team_id,
+      snapshot: publicTradeAssetSnapshot(asset.proposal_snapshot) }));
+    insertIdempotencyStatement.run({ ...command, requestHash });
+    const changed = database.prepare(`UPDATE trades SET updated_at_ms = @createdAtMs, version = version + 1
+      WHERE league_id = @leagueId AND id = @tradeId AND status = 'proposed' AND version = @expectedVersion`).run(command);
+    if (changed.changes !== 1) throw new TradeLifecyclePolicyError(TRADE_LIFECYCLE_CODES.versionConflict);
+    database.prepare("DELETE FROM trade_assets WHERE league_id = @leagueId AND trade_id = @tradeId").run(command);
+    for (const asset of assets) insertAssetStatement.run({ ...asset, leagueId: command.leagueId, tradeId: command.tradeId,
+      deadCapBaseSeasonId: asset.deadCapBaseSeasonId ?? null, deadCapAnnualAmountCents: asset.deadCapAnnualAmountCents ?? null,
+      deadCapTermYears: asset.deadCapTermYears ?? null });
+    const after = aggregate({ ...command, replayed: false });
+    const senderEdit = { editCount: (senderEditProjection(command).senderEdit?.editCount || 0) + 1,
+      lastEditedAtMs: command.createdAtMs };
+    const metadata = { schemaVersion: 1, actorAuthority: command.actorAuthority,
+      previousVersion: original.version, version: after.trade.version, ...senderEdit,
+      previousAssets: publicAssets(before.assets), assets: publicAssets(after.assets),
+      idempotencyRequestId: command.idempotencyRequestId,
+      revisionResult: { trade: after.trade, assets: after.assets, ...(after.participants ? { participants: after.participants } : {}), senderEdit } };
+    insertLifecycleEventStatement.run({ ...command, occurredAtMs: command.createdAtMs,
+      eventType: "proposal_edited", eventMetadataJson: JSON.stringify(metadata) });
+    insertTradePublication({ eventId: command.eventId, leagueId: command.leagueId, seasonId: command.seasonId,
+      tradeId: command.tradeId, actorUserId: command.actorUserId, actorAuthority: command.actorAuthority,
+      teamId: command.proposingTeamId, eventType: "trade_proposal_edited", displaySummary: "Trade proposal edited by its sender.",
+      reason: null, metadata: { proposalId: command.tradeId, ...publicEditMetadata(metadata) },
+      occurredAtMs: command.createdAtMs, tradeVersion: after.trade.version });
+    if (completeIdempotencyStatement.run(command).changes !== 1) {
+      throw repositoryError(REPOSITORY_ERROR_CODES.versionConflict, "The trade edit idempotency result changed concurrently.");
+    }
+    return editAggregate(database.prepare("SELECT * FROM trade_events WHERE id = ?").get(command.eventId), false);
+  });
+
   const createTransaction = database.transaction((rawCommand, counterTradeId = null) => {
     const command = {
       ...validateTradeProposalCreationCommand(rawCommand),
@@ -3220,6 +3321,12 @@ function createSqliteTradeProposalRepository({
       return executionOutcomeAggregate({ command, replayed: true, action });
     }
 
+    // Check after idempotent replay and inside the transaction. A recipient who
+    // saw an earlier revision must explicitly submit that displayed version.
+    if (action === "accept" && !envelope.clientVersionProvided && senderEditProjection(command).senderEdit) {
+      throw new TradeExecutionPolicyError(TRADE_EXECUTION_CODES.versionConflict);
+    }
+
     insertLifecycleIdempotencyStatement.run({
       ...command,
       operation,
@@ -3795,11 +3902,20 @@ function createSqliteTradeProposalRepository({
         });
       }
     },
-    executeAcceptance(rawCommand) {
+    editProposal(rawCommand, expectedVersion) {
+      try { return editTransaction.immediate(rawCommand, expectedVersion); }
+      catch (error) {
+        if (error instanceof TradeAssetPolicyError || error instanceof TradeProposalFoundationPolicyError ||
+            error instanceof TradeLifecyclePolicyError) throw error;
+        throw mapRepositoryError(error, { operation: "editTradeProposal", tableName: "trades" });
+      }
+    },
+    executeAcceptance(rawCommand, { clientVersionProvided = false } = {}) {
       try {
         return executionTransaction.immediate({
           action: "accept",
           command: rawCommand,
+          clientVersionProvided,
         });
       } catch (error) {
         if (
@@ -3917,7 +4033,7 @@ function createSqliteTradeProposalRepository({
               viewerUserId: stableId(viewerUserId),
               viewerMembershipId: stableId(viewerMembershipId),
             })
-            .map(row => tradeVisibility.project({ ...projectTradeProposalRow(row), ...participants.projection({ leagueId: row.league_id, tradeId: row.trade_id }) }, { viewerUserId, viewerMembershipId }))
+            .map(row => tradeVisibility.project({ ...projectTradeProposalRow(row), ...senderEditProjection({ leagueId: row.league_id, tradeId: row.trade_id }), ...participants.projection({ leagueId: row.league_id, tradeId: row.trade_id }) }, { viewerUserId, viewerMembershipId }))
         );
       } catch (error) {
         throw mapRepositoryError(error, {
@@ -3938,7 +4054,7 @@ function createSqliteTradeProposalRepository({
           "A visible trade detail row was not unique."
         );
         if (!row) return null;
-        const summary = tradeVisibility.project({ ...projectTradeProposalRow(row), ...participants.projection(input) }, { viewerUserId, viewerMembershipId });
+        const summary = tradeVisibility.project({ ...projectTradeProposalRow(row), ...senderEditProjection(input), ...participants.projection(input) }, { viewerUserId, viewerMembershipId });
         if (!summary.detailsVisible) return Object.freeze({ ...summary, assets: Object.freeze([]), history: Object.freeze([]) });
         return Object.freeze({
           ...summary,
@@ -3971,7 +4087,8 @@ function createSqliteTradeProposalRepository({
                 metadata:
                   event.metadata_json === null
                     ? null
-                    : Object.freeze(JSON.parse(event.metadata_json)),
+                    : event.event_type === "proposal_edited" ? publicEditMetadata(JSON.parse(event.metadata_json))
+                      : Object.freeze(JSON.parse(event.metadata_json)),
                 occurredAtMs: event.occurred_at_ms,
               })
             )

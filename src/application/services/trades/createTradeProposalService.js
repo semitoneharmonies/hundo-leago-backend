@@ -13,6 +13,7 @@ const {
 
 const IDEMPOTENCY_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const { validateTradeAcceptancePreviewInput } = require("../../../domain/trades/tradeLifecyclePolicy");
+const { TradeExecutionPolicyError, TRADE_EXECUTION_CODES } = require("../../../domain/trades/tradeExecutionPolicy");
 
 function assertMethod(value, method, description) {
   if (!value || typeof value[method] !== "function") {
@@ -51,6 +52,7 @@ function projectResult(result) {
       expiresAtMs: result.trade.expires_at_ms,
       effectiveDeadlineAtMs: result.trade.effective_deadline_at_ms,
       version: result.trade.version,
+      ...(result.senderEdit ? { senderEdit: result.senderEdit } : {}),
       assets: Object.freeze(
         result.assets.map((asset) =>
           Object.freeze({
@@ -183,7 +185,17 @@ function createTradeProposalService({
     return create({ ...request, counterTradeId });
   }
 
-  return Object.freeze({ create, counter, preview });
+  function edit({ tradeId, expectedVersion, ...request } = {}) {
+    const { tradeId: proposalId } = validateTradeAcceptancePreviewInput({ tradeId });
+    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) {
+      throw new TradeExecutionPolicyError(TRADE_EXECUTION_CODES.versionConflict);
+    }
+    const command = buildCommand(request);
+    const result = repository.editProposal({ ...command, tradeId: proposalId }, expectedVersion);
+    return Object.freeze({ ...projectResult(result), code: result.replayed ? "TRADE_PROPOSAL_REPLAYED" : "TRADE_PROPOSAL_EDITED" });
+  }
+
+  return Object.freeze({ create, counter, preview, edit });
 }
 
 module.exports = {

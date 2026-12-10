@@ -104,5 +104,6 @@ test('reactions use authenticated members, remain exclusive and persist without 
   assert.equal(f.store.getChat({roomId:f.a,actor:guest}).messages[0].usernameColour,null);
   f.advance(3600001);
   f.store.updateScores({roomId:f.a,pointsByPlayerId:{},final:true});
-  assert.throws(()=>react(guest,'like'),{code:'DAILY_CHAT_READ_ONLY'});
+  assert.equal(f.store.getRoom({roomId:f.a,actor:guest}).joined,false,'zero-salary managers leave at auction end');
+  assert.throws(()=>react(guest,'like'),{code:'DAILY_MEMBERSHIP_REQUIRED'});
 });

@@ -96,7 +96,11 @@ function createAggregateAnalyticsRouter({
         if (request.query.detail !== "pages") throw new Error("Invalid analytics detail.");
         options = { detail: "pages" };
       }
-      const keys = Object.keys(request.query).filter(key => key !== "detail");
+      if (Object.hasOwn(request.query, "league")) {
+        if (typeof request.query.league !== "string" || request.query.league !== "all" && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(request.query.league)) throw new Error("Invalid league filter.");
+        options.leagueId = request.query.league;
+      }
+      const keys = Object.keys(request.query).filter(key => !["detail", "league"].includes(key));
       if (keys.length > 1) throw new Error("Choose one analytics period.");
       if (keys.length === 1) {
         const key = keys[0], value = request.query[key];
@@ -111,7 +115,8 @@ function createAggregateAnalyticsRouter({
     try {
       return response.status(200).json({ data: analyticsStore.read(selection, options),
         meta: { requestId: adminSecurity.getRequestId(request) } });
-    } catch {
+    } catch (error) {
+      if (error?.code === "ANALYTICS_INPUT_INVALID") return fail(response, 400, "ANALYTICS_INPUT_INVALID", "Choose a valid analytics period and league.", adminSecurity.getRequestId(request));
       return fail(response, 503, "ANALYTICS_UNAVAILABLE", "Analytics could not be loaded. Try again shortly.", adminSecurity.getRequestId(request));
     }
   });
