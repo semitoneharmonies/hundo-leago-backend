@@ -59,6 +59,13 @@ const PROVIDER_GAME_KEYS = Object.freeze([
   "nhlGameScheduledStartsAtMs",
   "observedGameState",
 ]);
+// Provider response v2 adds affirmative participation without changing the
+// stored v1 coverage preimage or existing required historical-game bindings.
+const PARTICIPANT_RESPONSE_SCHEMA_VERSION = 2;
+const COMPLETED_PARTICIPATION_KEYS = Object.freeze([
+  "providerPlayerId", "providerTeamId", "nhlGameId",
+  "nhlGameScheduledStartsAtMs", "gamesPlayed", "goals", "assists",
+]);
 const NORMALIZED_OBSERVATION_KEYS = Object.freeze([
   "externalPlayerId",
   "nhlGameId",
@@ -546,15 +553,17 @@ function createPlayerGameCoverageRequirements(input = {}) {
   });
 }
 
-function normalizeProviderGame(candidate) {
+function normalizeProviderGame(candidate, responseSchemaVersion) {
   const code = PLAYER_GAME_COVERAGE_CODES.responseInvalid;
+  const hasParticipation = responseSchemaVersion === PARTICIPANT_RESPONSE_SCHEMA_VERSION &&
+    candidate !== null && typeof candidate === "object" && Object.hasOwn(candidate, "completedParticipation");
   const game = exactObject(
     candidate,
-    PROVIDER_GAME_KEYS,
+    hasParticipation ? [...PROVIDER_GAME_KEYS, "completedParticipation"] : PROVIDER_GAME_KEYS,
     "Provider expected game",
     code
   );
-  return {
+  const normalized = {
     providerTeamId: providerIdentity(
       game.providerTeamId,
       100,
@@ -572,9 +581,25 @@ function normalizeProviderGame(candidate) {
       code
     ),
   };
+  if (hasParticipation) {
+    const participation = exactObject(game.completedParticipation, COMPLETED_PARTICIPATION_KEYS, "Completed participation", code);
+    if (participation.gamesPlayed !== 1 || normalized.observedGameState !== "final") {
+      fail(code, "completed_participation_invalid", "Completed participation requires one game and a final observation.");
+    }
+    normalized.completedParticipation = {
+      providerPlayerId: providerIdentity(participation.providerPlayerId, 100, "Participant identifier", code),
+      providerTeamId: providerIdentity(participation.providerTeamId, 100, "Participant team", code),
+      nhlGameId: nhlGameId(participation.nhlGameId, code),
+      nhlGameScheduledStartsAtMs: safeTimestamp(participation.nhlGameScheduledStartsAtMs, "Participant game start", code),
+      gamesPlayed: 1,
+      goals: nonNegativeInteger(participation.goals, "Participant goals", code),
+      assists: nonNegativeInteger(participation.assists, "Participant assists", code),
+    };
+  }
+  return normalized;
 }
 
-function normalizeProviderPlayer(candidate) {
+function normalizeProviderPlayer(candidate, responseSchemaVersion) {
   const code = PLAYER_GAME_COVERAGE_CODES.responseInvalid;
   const player = exactObject(
     candidate,
@@ -599,7 +624,7 @@ function normalizeProviderPlayer(candidate) {
     player.games,
     "Provider player games",
     code
-  ).map(normalizeProviderGame);
+  ).map((game) => normalizeProviderGame(game, responseSchemaVersion));
   games.sort((left, right) =>
     compareUnicodeScalarStrings(left.nhlGameId, right.nhlGameId) ||
     compareSafeIntegers(
@@ -843,6 +868,8 @@ function assertRequiredPlayerGameCoverage(
   requiredPlayerGames,
   coverage,
   providerPlayers,
+  responseSchemaVersion,
+  observations,
   capturedAtMs
 ) {
   const expectedByIdentity = new Map(
@@ -882,15 +909,34 @@ function assertRequiredPlayerGameCoverage(
     exactHistoricalIdentities.add(identity);
   }
 
+  const observationsByIdentity = responseSchemaVersion === PARTICIPANT_RESPONSE_SCHEMA_VERSION ? new Map(observations.map((row) => [
+    `${row.externalPlayerId}\u0000${row.nhlGameId}`, row,
+  ])) : null;
   for (const player of providerPlayers) {
     if (player.disposition !== "expected_game") continue;
     for (const game of player.games) {
       const identity = `${player.playerId}\u0000${game.nhlGameId}`;
+      const participation = game.completedParticipation;
+      if (participation) {
+        const observation = observationsByIdentity.get(`${player.providerPlayerId}\u0000${game.nhlGameId}`);
+        if (participation.providerPlayerId !== player.providerPlayerId ||
+            participation.providerTeamId !== game.providerTeamId ||
+            participation.nhlGameId !== game.nhlGameId ||
+            participation.nhlGameScheduledStartsAtMs !== game.nhlGameScheduledStartsAtMs ||
+            game.nhlGameScheduledStartsAtMs > capturedAtMs ||
+            !observation || observation.observedGameState !== "final" ||
+            observation.nhlGameScheduledStartsAtMs !== game.nhlGameScheduledStartsAtMs ||
+            observation.goals !== participation.goals || observation.assists !== participation.assists) {
+          fail(PLAYER_GAME_COVERAGE_CODES.responseInvalid, "completed_participation_binding_mismatch",
+            "Completed participation must bind the exact player, team, game and final observation.");
+        }
+      }
       if (exactHistoricalIdentities.has(identity)) continue;
-      // Completed appearances retain their actual team after an NHL team change.
-      // Their exact final observations are still required below; sealed late-lock
-      // bindings were checked above and are never replaced by the current team.
+      if (participation) continue;
+      // Legacy providers have no participation field. Preserve their existing
+      // final-game rule and still require an exact observation below.
       if (
+        responseSchemaVersion === PLAYER_GAME_COVERAGE_SET_SCHEMA_VERSION &&
         game.observedGameState === "final" &&
         game.nhlGameScheduledStartsAtMs <= capturedAtMs
       ) continue;
@@ -990,7 +1036,8 @@ function normalizePlayerGameCoverageResponse(input = {}) {
   );
   if (
     response.schemaVersion !==
-      PLAYER_GAME_COVERAGE_SET_SCHEMA_VERSION
+      PLAYER_GAME_COVERAGE_SET_SCHEMA_VERSION &&
+    response.schemaVersion !== PARTICIPANT_RESPONSE_SCHEMA_VERSION
   ) {
     fail(
       PLAYER_GAME_COVERAGE_CODES.responseInvalid,
@@ -1015,7 +1062,7 @@ function normalizePlayerGameCoverageResponse(input = {}) {
     response.players,
     "Provider coverage players",
     PLAYER_GAME_COVERAGE_CODES.responseInvalid
-  ).map(normalizeProviderPlayer);
+  ).map((player) => normalizeProviderPlayer(player, response.schemaVersion));
   const playerIds = new Map();
   const providerPlayerIds = new Map();
   for (const player of providerPlayers) {
@@ -1039,14 +1086,16 @@ function normalizePlayerGameCoverageResponse(input = {}) {
   assertExactRequiredPlayers(requiredPlayers, providerPlayers);
 
   const coverage = flattenProviderCoverage(providerPlayers);
+  const observations = normalizeObservationRows(
+    request.observationRows,
+    capturedAtMs
+  );
   assertRequiredPlayerGameCoverage(
     requiredPlayerGames,
     coverage,
     providerPlayers,
-    capturedAtMs
-  );
-  const observations = normalizeObservationRows(
-    request.observationRows,
+    response.schemaVersion,
+    observations,
     capturedAtMs
   );
   assertExpectedObservationEquality(coverage, observations);

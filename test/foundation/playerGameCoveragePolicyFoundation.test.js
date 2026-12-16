@@ -795,7 +795,7 @@ describe("FAD-05 player-game coverage policy", () => {
   test("rejects invalid provider schema, capture, and closed shapes", () => {
     const cases = [
       responseInput({
-        response: providerResponse([], { schemaVersion: 2 }),
+        response: providerResponse([], { schemaVersion: 3 }),
       }),
       responseInput({
         response: providerResponse([], {

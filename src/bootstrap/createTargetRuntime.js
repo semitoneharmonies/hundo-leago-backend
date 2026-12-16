@@ -1234,6 +1234,7 @@ const TARGET_ENDPOINTS = Object.freeze([
   ["POST", "/api/v1/leagues/:leagueId/trades/:tradeId/acknowledge", "trade"],
   ["POST", "/api/v1/leagues/:leagueId/trades/:tradeId/counter", "trade"],
   ["GET", "/api/v1/leagues/:leagueId/trades/:tradeId", "trade"],
+  ["PUT", "/api/v1/leagues/:leagueId/trades/:tradeId", "trade"],
   [
     "GET",
     "/api/v1/leagues/:leagueId/trades/:tradeId/acceptance-preview",

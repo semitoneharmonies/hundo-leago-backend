@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
-const express = require("express");
 const { describe, test } = require("node:test");
 
+const { createTargetApplication, TARGET_ROUTER_KEYS } = require("../../src/bootstrap/createTargetRuntime");
 const { createTradeRouter } = require("../../src/transport/http/createTradeRouter");
 
 const LEAGUE_ID = "00000000-0000-4000-8000-000000000001";
@@ -64,8 +64,10 @@ function services(calls, { edit, accept } = {}) {
 }
 
 async function startApi(t, stubs, securityCalls = []) {
-  const app = express();
-  app.use(createTradeRouter({ requestSecurity: requestSecurity(securityCalls), ...stubs }));
+  // Exercise the runtime's method/path dispatch as well as the trade router itself.
+  const routers = Object.fromEntries(TARGET_ROUTER_KEYS.map(key => [key, (_req, _res, next) => next()]));
+  routers.trade = createTradeRouter({ requestSecurity: requestSecurity(securityCalls), ...stubs });
+  const app = createTargetApplication({ routers });
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
   t.after(() => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
@@ -116,14 +118,14 @@ describe("sender edit HTTP contract", () => {
     const url = await startApi(t, services(calls, {
       edit: async input => {
         calls.push({ method: "edit", input });
-        return { code: "TRADE_PROPOSAL_EDITED", trade: { id: TRADE_ID, version: 4, senderEdit: { editCount: 1, lastEditedAtMs: 1000 } } };
+        return { code: "TRADE_PROPOSAL_EDITED", proposal: { id: TRADE_ID, version: 4, senderEdit: { editCount: 1, lastEditedAtMs: 1000 } } };
       },
     }));
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = await fetch(url, editRequest());
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), {
-        data: { code: "TRADE_PROPOSAL_EDITED", trade: { id: TRADE_ID, version: 4, senderEdit: { editCount: 1, lastEditedAtMs: 1000 } } },
+        data: { code: "TRADE_PROPOSAL_EDITED", proposal: { id: TRADE_ID, version: 4, senderEdit: { editCount: 1, lastEditedAtMs: 1000 } } },
         meta: { requestId: REQUEST_ID },
       });
     }

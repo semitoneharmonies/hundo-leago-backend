@@ -145,7 +145,7 @@ async function createDailyCompanionBackup({ file, workDirectory, config, objectS
   await restoreDailyCompanionBackupToCleanPath({ manifestObjectKey: base.manifestObjectKey, config, objectStorage, temporaryRoot: workDirectory, targetDatabasePath: path.join(workDirectory, "offsite-restored.sqlite3"), expectedOccurrence: base });
   return manifest;
 }
-function createDailyCompanionBackupJob({ databasePath, config, objectStorage, backendBuildId, logger, cadence = () => "hourly", nowMs = Date.now, temporaryRoot = os.tmpdir(), setIntervalFunction = setInterval, clearIntervalFunction = clearInterval } = {}) {
+function createDailyCompanionBackupJob({ enqueue = task => Promise.resolve().then(task), databasePath, config, objectStorage, backendBuildId, logger, cadence = () => "hourly", nowMs = Date.now, temporaryRoot = os.tmpdir(), setIntervalFunction = setInterval, clearIntervalFunction = clearInterval } = {}) {
   validateConfig(config);
   demand(typeof backendBuildId === "string" && backendBuildId.trim() && typeof logger?.info === "function" && typeof logger?.error === "function" && typeof cadence === "function" && typeof nowMs === "function", "DAILY_BACKUP_CONFIG_INVALID");
   demand(["putPrivateObject", "headPrivateObject", "getPrivateObject"].every(name => typeof objectStorage?.[name] === "function"), "DAILY_BACKUP_CONFIG_INVALID");
@@ -196,7 +196,7 @@ function createDailyCompanionBackupJob({ databasePath, config, objectStorage, ba
   function run() {
     if (closed) return Promise.resolve({ status: "skipped", reason: "closed" });
     if (inFlight) return Promise.resolve({ status: "skipped", reason: "overlap" });
-    const pending = Promise.resolve().then(execute); inFlight = pending;
+    const pending = enqueue(execute); inFlight = pending;
     pending.then(() => { if (inFlight === pending) inFlight = null; }, () => { if (inFlight === pending) inFlight = null; });
     return pending;
   }

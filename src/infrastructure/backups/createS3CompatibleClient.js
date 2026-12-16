@@ -25,6 +25,31 @@ function amzTime(value) {
   return value.toISOString().replace(/[:-]|\.\d{3}/g, "");
 }
 
+async function readExactBody(response, expectedBytes) {
+  const stream = response.body;
+  const reader = stream?.getReader();
+  if (!reader) throw new Error("Missing private backup response stream");
+  try {
+    if (response.headers.get("content-length") !== String(expectedBytes)) {
+      throw new Error("Private backup response length changed");
+    }
+    const buffer = Buffer.alloc(expectedBytes);
+    let offset = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > expectedBytes - offset) throw new Error("Private backup response too large");
+      buffer.set(value, offset);
+      offset += value.byteLength;
+    }
+    if (offset !== expectedBytes) throw new Error("Truncated private backup response");
+    return buffer;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 function createS3CompatibleClient({
   endpoint,
   region,
@@ -145,8 +170,12 @@ function createS3CompatibleClient({
       }
       return Object.freeze({ byteSize, sha256: checksum });
     },
-    async getObject({ key } = {}) {
+    async getObject({ key, expectedBytes } = {}) {
+      if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes < 1 || expectedBytes > 8 * 1024 * 1024)) {
+        throw new RangeError("Invalid bounded backup response size");
+      }
       const response = await request({ method: "GET", key });
+      if (expectedBytes !== undefined) return Object.freeze({ body: await readExactBody(response, expectedBytes) });
       return Object.freeze({ body: Buffer.from(await response.arrayBuffer()) });
     },
   });

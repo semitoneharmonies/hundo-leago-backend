@@ -44,8 +44,8 @@ function createObjectStorageAdapter({ client } = {}) {
     async headPrivateObject({ objectKey } = {}) {
       return client.headObject({ key: key(objectKey) });
     },
-    async getPrivateObject({ objectKey } = {}) {
-      const result = await client.getObject({ key: key(objectKey) });
+    async getPrivateObject({ objectKey, expectedBytes } = {}) {
+      const result = await client.getObject({ key: key(objectKey), ...(expectedBytes === undefined ? {} : { expectedBytes }) });
       if (!result || !Buffer.isBuffer(result.body)) {
         throw new Error("The private object response is invalid.");
       }

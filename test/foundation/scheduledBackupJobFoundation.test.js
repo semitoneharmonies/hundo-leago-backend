@@ -32,9 +32,9 @@ async function fixture(t, appEnv = "staging") {
     fs.rmSync(temporaryRoot, { recursive: true, force: true });
   });
   fs.mkdirSync(fixtureMigrations);
-  // Verify the two-league seed at its supported schema before upgrading the backup source.
+  // The cap reader needs migration 98. Exercise the final upgrade to 99 before backup.
   for (const name of fs.readdirSync(migrationsDirectory)) {
-    if (/^\d{4}_.*\.sql$/.test(name) && Number(name.slice(0, 4)) <= 95) {
+    if (/^\d{4}_.*\.sql$/.test(name) && Number(name.slice(0, 4)) <= 98) {
       fs.copyFileSync(path.join(migrationsDirectory, name), path.join(fixtureMigrations, name));
     }
   }
@@ -345,4 +345,73 @@ test("staging stays daily while production uses the twice-weekly schedule in eve
     }
   }
   assert.throws(() => selectBackupCadence({ appEnv: "unknown", leagueWriteMode: "open", hasActiveSeason: false }), /explicit runtime state/);
+});
+
+test("one runtime queue serializes the main and Daily workers, including after a failure", async () => {
+  const { createBackupQueue } = require("../../src/operations/backups/createScheduledBackupJob");
+  const enqueue = createBackupQueue();
+  const order = [];
+  const { promise, resolve } = Promise.withResolvers();
+  const first = enqueue(async () => { order.push("main"); await promise; order.push("analytics"); throw new Error("fixture"); });
+  const second = enqueue(async () => { order.push("daily"); });
+  await Promise.resolve();
+  assert.deepEqual(order, ["main"]);
+  resolve();
+  await assert.rejects(first, /fixture/);
+  await second;
+  assert.deepEqual(order, ["main", "analytics", "daily"]);
+});
+
+test("production backs up analytics once after a verified scheduled main and preserves the live fixture", async t => {
+  const { createAggregateAnalyticsStore } = require("../../src/analytics/createAggregateAnalyticsStore");
+  const { createAnalyticsCompanionBackup } = require("../../src/operations/backups/createAnalyticsCompanionBackup");
+  const { source, state, job } = await fixture(t, "production");
+  state.now = Date.parse("2026-12-11T15:00:00Z");
+  const filename = source.databasePath + ".analytics.sqlite3";
+  const analytics = createAggregateAnalyticsStore({ filename, clock: () => state.now, readAccountTotals: () => ({}) });
+  try { analytics.record({ metric: "install.reported", value: 1 }); } finally { analytics.close(); }
+  const before = hash(fs.readFileSync(filename));
+  const cadence = () => "twice-weekly";
+  let calls = 0;
+  const worker = job({ cadence, analyticsBackup: async input => {
+    calls++;
+    assert.equal(input.databasePath, filename);
+    assert.equal(source.database.prepare("SELECT count(*) n FROM backup_catalog WHERE id=?").get(input.mainManifest.backupId).n, 1);
+    assert.equal(state.timers.at(-1).cleared, true);
+    return createAnalyticsCompanionBackup(input);
+  } });
+  const result = await worker.run();
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.analyticsStatus, "verified");
+  const key = state.calls.find(k => k.endsWith(".analytics-sidecar.json"));
+  const receipt = JSON.parse(state.objects.get(key));
+  assert.equal(receipt.parentBackupId, result.backupId);
+  assert.equal(hash(state.objects.get(receipt.storageObjectKey)), receipt.encryptedArtifactSha256);
+  assert.equal(hash(fs.readFileSync(filename)), before);
+  assert.equal((await worker.run()).status, "skipped");
+  assert.equal(calls, 1);
+  assert.equal(state.calls.length, 5);
+  assert.equal(state.logs.at(-1)[0], "analytics_backup.verified");
+});
+
+test("an analytics outage leaves the main receipt valid, with no immediate retry or sensitive log data", async t => {
+  const { source, state, job } = await fixture(t, "production");
+  state.now = Date.parse("2026-12-11T15:00:00Z");
+  const worker = job({ cadence: () => "twice-weekly", analyticsBackup: async () => { throw new Error("private detail"); } });
+  const result = await worker.run();
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.analyticsStatus, "failed");
+  assert.equal(state.logs.at(-1)[0], "analytics_backup.failed");
+  assert(!JSON.stringify(state.logs).includes("private detail"));
+  assert.equal(source.database.prepare("SELECT count(*) n FROM backup_catalog WHERE id=?").get(result.backupId).n, 1);
+  assert.equal((await worker.run()).status, "skipped");
+  assert.equal(state.calls.length, 3);
+});
+
+test("the analytics companion is excluded from staging even when supplied", async t => {
+  const { job } = await fixture(t, "staging");
+  let calls = 0;
+  const result = await job({ analyticsBackup: async () => { calls++; } }).run();
+  assert.equal(result.status, "succeeded");
+  assert.equal(calls, 0);
 });

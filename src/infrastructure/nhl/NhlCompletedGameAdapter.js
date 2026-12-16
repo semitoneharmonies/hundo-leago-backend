@@ -312,7 +312,15 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
         // Complete team boxscores affirm a non-participant's zero, including scratches.
         const goals = stats?.goals ?? 0, assists = stats?.assists ?? 0;
         if (Object.hasOwn(selectedGame, "goals") && (goals !== selectedGame.goals || assists !== selectedGame.assists)) fail("NHL totals and player-game evidence disagree.");
-        entries.push({ providerTeamId: gameTeamId, nhlGameId: game.id, nhlGameScheduledStartsAtMs: game.startsAtMs, observedGameState: box.state });
+        const entry = { providerTeamId: gameTeamId, nhlGameId: game.id, nhlGameScheduledStartsAtMs: game.startsAtMs, observedGameState: box.state };
+        if (gameTeamId !== teamId && Object.hasOwn(selectedGame, "goals")) {
+          // An actual completed appearance is distinct from a current-team
+          // schedule inference. Preserve its old team and all weekly points.
+          if (!game.final || !stats) fail("Historical NHL participation has no matching final player evidence.");
+          entry.completedParticipation = { providerPlayerId: playerId, providerTeamId: gameTeamId,
+            nhlGameId: game.id, nhlGameScheduledStartsAtMs: game.startsAtMs, gamesPlayed: 1, goals, assists };
+        }
+        entries.push(entry);
         playerGameRows.push({ playerId, nhlGameId: game.id, nhlGameScheduledStartsAtMs: game.startsAtMs, observedGameState: box.state, goals, assists, sourceUpdatedAtMs: startedAtMs });
       }
       coverage.push({ playerId: player.playerId, providerPlayerId: player.providerPlayerId, providerTeamId: teamId, disposition: entries.length ? "expected_game" : teamId === null ? "no_team" : "no_due_game", games: entries });
@@ -359,7 +367,8 @@ function createNhlCompletedGameAdapter({ fetchImpl = fetch, nowMs = Date.now, re
     }
     if (completedGameCache && cacheUpdates.length) completedGameCache.save(cacheUpdates);
     gameStateSnapshot = { season, observedAtMs: startedAtMs, sourceVersion, games: new Map([...boxscores].map(([id, box]) => [id, { nhlGameId: id, nhlGameScheduledStartsAtMs: box.game.startsAtMs, observedGameState: box.state }])) };
-    return { provider: PROVIDER_NAME, sourceVersion, capturedAtMs, totalsSourceUpdatedAtMs: startedAtMs, totalsRows: [...totals.values()], playerGameRows, playerGameCoverage: { schemaVersion: 1, throughAtMs: capturedAtMs, players: coverage }, nhlGameCollection, ...(expanded ? { expandedScoring } : {}) };
+    const coverageSchemaVersion = coverage.some((player) => player.games.some((game) => game.completedParticipation)) ? 2 : 1;
+    return { provider: PROVIDER_NAME, sourceVersion, capturedAtMs, totalsSourceUpdatedAtMs: startedAtMs, totalsRows: [...totals.values()], playerGameRows, playerGameCoverage: { schemaVersion: coverageSchemaVersion, throughAtMs: capturedAtMs, players: coverage }, nhlGameCollection, ...(expanded ? { expandedScoring } : {}) };
   }
 
   async function fetchGameStates({ nhlSeasonKey, requestedAtMs, games }) {

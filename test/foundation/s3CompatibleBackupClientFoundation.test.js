@@ -277,3 +277,29 @@ test("deployed backup arguments are explicit and have no force bypass", () => {
     { code: "BACKUP_ARGUMENT_INVALID" }
   );
 });
+
+test("analytics downloads enforce a bounded HEAD size before allocation and reject inconsistent streams", async () => {
+  const objectKey = "production/backups/companions/analytics-test.enc";
+  const payload = Buffer.from("verified");
+  const expectedBytes = payload.length;
+  let declared = expectedBytes, data = payload, calls = 0;
+  const client = createS3CompatibleClient({ endpoint: "https://objects.example.test", region: "local-1", bucket: "test-backup",
+    accessKeyId: "fixture", secretAccessKey: "fixture-secret", async fetchImplementation() {
+      calls++;
+      return new Response(data, { headers: { "content-length": String(declared) } });
+    } });
+  const store = createObjectStorageAdapter({ client });
+  for (const bad of [0, -1, 1.5, 8 * 1024 * 1024 + 1]) {
+    await assert.rejects(store.getPrivateObject({ objectKey, expectedBytes: bad }));
+  }
+  assert.equal(calls, 0);
+  const read = () => store.getPrivateObject({ objectKey, expectedBytes });
+  assert.deepEqual((await read()).body, payload);
+  declared++;
+  await assert.rejects(read(), /length changed/);
+  declared = expectedBytes;
+  data = payload.subarray(0, 2);
+  await assert.rejects(read(), /Truncated/);
+  data = Buffer.concat([payload, payload]);
+  await assert.rejects(read(), /too large/);
+});

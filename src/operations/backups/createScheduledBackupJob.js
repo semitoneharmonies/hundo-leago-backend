@@ -8,23 +8,67 @@ const { occurrenceReceiptKey, loadOccurrenceReceipt, publishOccurrenceReceipt, c
 const INTERVAL_MS = 60_000;
 const MINIMUM_FREE_MARGIN = 64n * 1024n * 1024n;
 
-function assertBackupDiskSpace({ databasePath, persistentRoot, fsModule = fs }) {
+function backupDiskReserveBytes({ databasePath, fsModule = fs }) {
   const size = fsModule.statSync(databasePath, { bigint: true }).size;
   let walSize = 0n;
   try { walSize = fsModule.statSync(`${databasePath}-wal`, { bigint: true }).size; }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+  return 4n * (size + walSize) + MINIMUM_FREE_MARGIN;
+}
+
+function assertBackupDiskSpace({ databasePath, persistentRoot, fsModule = fs }) {
+  const reserve = backupDiskReserveBytes({ databasePath, fsModule });
   const { bavail, bsize } = fsModule.statfsSync(persistentRoot, { bigint: true });
-  if (bavail * bsize < 4n * (size + walSize) + MINIMUM_FREE_MARGIN) {
+  if (bavail * bsize < reserve) {
     const error = new Error("There is insufficient free space for a safe backup.");
     error.code = "BACKUP_DISK_SPACE_INSUFFICIENT";
     throw error;
   }
 }
 
+// Report transitions between backups, without acquiring a lease or writing
+// job state. This advisory buffer never replaces the actual admission check.
+function createReserveObserver({ databasePath, persistentRoot, fsModule, logger }) {
+  let previous = "normal";
+  let nextSample = 0;
+  return function observe(now) {
+    if (now < nextSample || typeof logger.warn !== "function") return;
+    nextSample = now + 60 * 60_000;
+    let state, fields;
+    try {
+      const required = backupDiskReserveBytes({ databasePath, fsModule });
+      const { bavail, bsize } = fsModule.statfsSync(persistentRoot, { bigint: true });
+      const available = bavail * bsize;
+      state = available < required ? "insufficient" : available * 2n < required * 3n ? "low" : "normal";
+      fields = { availableBytes: String(available), requiredBytes: String(required) };
+    } catch {
+      state = "unavailable";
+      fields = {};
+    }
+    if (state === previous) return;
+    try {
+      const level = state === "normal" ? "info" : "warn";
+      logger[level]("scheduled_backup.reserve_" + state, fields);
+      previous = state;
+    } catch { /* Diagnostics must never prevent a backup or affect its result. */ }
+  };
+}
+
+// A runtime owns two workers. Each worker accepts at most one pending run,
+// including time spent waiting for the other worker's scratch space to clear.
+function createBackupQueue() {
+  let tail = Promise.resolve();
+  return function enqueue(task) {
+    const next = tail.then(task);
+    tail = next.then(() => undefined, () => undefined);
+    return next;
+  };
+}
+
 function createScheduledBackupJob({ databasePath, config, repository, objectStorage, backendBuildId,
   cadence, logger, nowMs = Date.now, createId = crypto.randomUUID, leaseOwner = `backup:${crypto.randomUUID()}`,
   setIntervalFunction = setInterval, clearIntervalFunction = clearInterval,
-  fsModule = fs,
+  fsModule = fs, enqueue = createBackupQueue(), analyticsBackup = null,
 } = {}) {
   if (!config || config.scheduleEnabled !== true || !["staging", "production"].includes(config.appEnv) ||
       typeof databasePath !== "string" || typeof backendBuildId !== "string" || !backendBuildId.trim() ||
@@ -39,11 +83,34 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
   let inFlight = null;
   let started = null;
   let closed = false;
+  const observeReserve = createReserveObserver({ databasePath, persistentRoot: config.persistentRoot, fsModule, logger });
 
   async function execute() {
     let claim = null;
     let heartbeat = null;
     let leaseError = null;
+    async function finish(qualified) {
+      const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(qualified) });
+      claim = null;
+      clearIntervalFunction(heartbeat);
+      heartbeat = null;
+      logger.info("scheduled_backup.verified", { backupId: completion.backupId });
+      if (config.appEnv !== "production" || !analyticsBackup) return completion;
+
+      // A verified main backup stays final. Companion failure must never cause
+      // a second main upload or mark the successful main occurrence failed.
+      try {
+        const analytics = await analyticsBackup({ databasePath: databasePath + ".analytics.sqlite3",
+          config, objectStorage, backendBuildId, nowMs, mainManifest: qualified.manifest });
+        if (analytics?.status !== "verified" || analytics.parentBackupId !== completion.backupId ||
+            !analytics.backupId) throw new Error("Mismatched analytics receipt");
+        logger.info("analytics_backup.verified", { backupId: analytics.backupId, parentBackupId: completion.backupId });
+        return Object.freeze({ ...completion, analyticsStatus: "verified" });
+      } catch {
+        logger.error("analytics_backup.failed", { code: "ANALYTICS_BACKUP_FAILED", parentBackupId: completion.backupId });
+        return Object.freeze({ ...completion, analyticsStatus: "failed" });
+      }
+    }
     function renew() {
       if (leaseError) throw leaseError;
       claim = repository.renew({ claim, nowMs: nowMs() });
@@ -51,9 +118,13 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
     try {
       const desiredCadence = cadence();
       if (config.appEnv === "staging" && desiredCadence !== "daily") throw new Error("Invalid staging backup cadence");
-      const claimed = repository.claim({ cadence: desiredCadence, nowMs: nowMs(),
+      const claimTime = nowMs();
+      const claimed = repository.claim({ cadence: desiredCadence, nowMs: claimTime,
         runId: createId(), backupId: createId(), leaseToken: createId(), leaseOwner });
-      if (claimed.status !== "claimed") return claimed;
+      if (claimed.status !== "claimed") {
+        observeReserve(claimTime);
+        return claimed;
+      }
       claim = claimed.claim;
       heartbeat = setIntervalFunction(() => {
         try { renew(); } catch (error) { leaseError = error; }
@@ -68,11 +139,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
         return result;
       }]));
       const resumed = await loadOccurrenceReceipt({ config, claim, objectStorage: guardedStorage });
-      if (resumed) {
-        const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(resumed) });
-        logger.info("scheduled_backup.verified", { backupId: completion.backupId });
-        return completion;
-      }
+      if (resumed) return await finish(resumed);
       assertBackupDiskSpace({ databasePath, persistentRoot: config.persistentRoot, fsModule });
       const scheduledOccurrence = { jobRunId: claim.runId, occurrenceKey: claim.occurrenceKey,
         supersedesBackupId: claim.supersedesBackupId, completionObjectKey: occurrenceReceiptKey({ config, claim }) };
@@ -92,9 +159,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
         throw new Error("Scheduled backup manifest does not match its occurrence");
       }
       const qualified = await publishOccurrenceReceipt({ manifest, config, claim, objectStorage: guardedStorage });
-      const completion = repository.complete({ claim, nowMs: nowMs(), evidence: catalogEvidence(qualified) });
-      logger.info("scheduled_backup.verified", { backupId: completion.backupId });
-      return completion;
+      return await finish(qualified);
     } catch (error) {
       if (claim) {
         try { repository.fail({ claim, nowMs: nowMs() }); } catch { /* An expired owner cannot change the replacement attempt. */ }
@@ -108,7 +173,7 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
   function run() {
     if (closed) return Promise.resolve(Object.freeze({ status: "skipped", reason: "closed" }));
     if (inFlight) return Promise.resolve(Object.freeze({ status: "skipped", reason: "overlap" }));
-    const cycle = Promise.resolve().then(execute);
+    const cycle = enqueue(execute);
     inFlight = cycle;
     cycle.then(() => { if (inFlight === cycle) inFlight = null; }, () => { if (inFlight === cycle) inFlight = null; });
     return cycle;
@@ -131,4 +196,4 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
   });
 }
 
-module.exports = { INTERVAL_MS, MINIMUM_FREE_MARGIN, assertBackupDiskSpace, createScheduledBackupJob };
+module.exports = { createBackupQueue, INTERVAL_MS, MINIMUM_FREE_MARGIN, assertBackupDiskSpace, createScheduledBackupJob };

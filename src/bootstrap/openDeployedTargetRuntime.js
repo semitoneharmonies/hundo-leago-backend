@@ -1,5 +1,7 @@
 const fs = require("node:fs");
 const { createDeployedBackupJob } = require("./createDeployedBackupJob");
+const { createBackupQueue } = require("../operations/backups/createScheduledBackupJob");
+const { createAnalyticsCompanionBackup } = require("../operations/backups/createAnalyticsCompanionBackup");
 const { createDeployedDailyBackupJob } = require("./createDeployedDailyBackupJob");
 const { assertRecoveryRuntimeAllowed } = require("../infrastructure/database/recoveryHold");
 
@@ -425,10 +427,12 @@ function openDeployedTargetRuntime({
       runtimeConfig
     );
     assertRecoveryRuntimeAllowed(connection.database);
+    const enqueue = createBackupQueue();
     const backupJob = createDeployedBackupJob({ database: connection.database, config: runtimeConfig,
-      logger: securityFoundations.logger, fetchImplementation: backupFetchImplementation, jobOptions: backupJobOptions });
+      logger: securityFoundations.logger, fetchImplementation: backupFetchImplementation, jobOptions: { ...backupJobOptions, enqueue,
+        analyticsBackup: runtimeConfig.appEnv === "production" ? createAnalyticsCompanionBackup : null } });
     const dailyBackupJob = createDeployedDailyBackupJob({ config: runtimeConfig,
-      logger: securityFoundations.logger, fetchImplementation: backupFetchImplementation, jobOptions: dailyBackupJobOptions });
+      logger: securityFoundations.logger, fetchImplementation: backupFetchImplementation, jobOptions: { ...dailyBackupJobOptions, enqueue } });
     const stagingAccountAutoVerificationEnabled =
       isStagingAccountAutoVerificationEnabled(config);
     runtime = createRuntimeFunction({
