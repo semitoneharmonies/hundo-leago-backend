@@ -10,6 +10,19 @@ const expandedFixtures = require("../fixtures/nhlExpandedScoringGames.json");
 const { normalizeExpandedSnapshot } = require("../../src/domain/statistics/expandedStatisticsSnapshotPolicy");
 const { seasonScheduleResponse } = require("../helpers/nhlSeasonScheduleFixture");
 
+function reportDate(url) {
+  const query = url.searchParams;
+  const match = /^gameDate<="(\d{4}-\d{2}-\d{2}) 23:59:59" and gameDate>="\1" and gameTypeId=2$/.exec(query.get("cayenneExp"));
+  assert.ok(match, query.get("cayenneExp"));
+  assert.equal(query.get("limit"), "100");
+  assert.equal(query.get("isGame"), "true");
+  assert.equal(query.get("isAggregate"), "false");
+  assert.deepEqual(JSON.parse(query.get("sort")), [
+    { property: "gameId", direction: "ASC" }, { property: "playerId", direction: "ASC" },
+  ]);
+  return match[1];
+}
+
 test("game refresh windows cover early games, midnight and prolonged live games with bounded schedule requests", async () => {
   let now = Date.parse("2026-10-10T07:00:00Z"), calls = 0;
   const games = [
@@ -32,7 +45,8 @@ test("enabled NHL collector carries all categories and the real penalty-shot exc
   const captured = structuredClone(expandedFixtures.games.find(game => game.gameId === 2025020477));
   const gameId = 2026020477;
   for (const report of ["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"]) {
-    for (const row of captured[report]) row.gameId = gameId;
+    for (const row of captured[report]) Object.assign(row, { gameId, gameDate: "2026-12-10" });
+    captured[report].sort((a, b) => a.playerId - b.playerId);
   }
   const landing = captured.penaltyShotLandings[0];
   landing.id = gameId; landing.season = 20262027;
@@ -58,6 +72,7 @@ test("enabled NHL collector carries all categories and the real penalty-shot exc
       else if (url.pathname.includes("/player/")) data = { playerId: chosen.playerId, position: "L", currentTeamId: teamId, isActive: true };
       else {
         const report = url.pathname.split("/").at(-1);
+        assert.equal(reportDate(url), "2026-12-10");
         const rows = incomplete && report === "penalties" ? captured[report].slice(1) : captured[report];
         assert.ok(rows, url.pathname);
         data = { total: rows.length, data: rows };
@@ -86,11 +101,12 @@ test("enabled NHL collector carries all categories and the real penalty-shot exc
   await assert.rejects(adapter.fetchLiveSnapshot(input), { code: "NHL_EXPANDED_REPORT_INCOMPLETE" });
 });
 
-test("expanded NHL reports request each game with equality and reject incomplete pages", async () => {
+test("expanded NHL reports group five games by Eastern day and reject truncated or inconsistent second pages", async () => {
   const captured = expandedFixtures.games.find(game => game.gameId === 2025020477);
   const gameIds = [2026020477, 2026020478, 2026020479, 2026020480, 2026020481];
   const reports = Object.fromEntries(["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].map(report =>
-    [report, gameIds.flatMap(gameId => captured[report].map(row => ({ ...row, gameId })))]));
+    [report, gameIds.flatMap(gameId => captured[report].map(row => ({ ...row, gameId, gameDate: "2026-12-10" }))
+      .sort((a, b) => a.playerId - b.playerId))]));
   const calls = [];
   const games = gameIds.map(id => ({ id, season: 20262027, gameType: 2,
     easternStartTime: "2026-12-10T19:00:00", homeTeamId: 13, visitingTeamId: 16, gameStateId: 7 }));
@@ -115,15 +131,16 @@ test("expanded NHL reports request each game with equality and reject incomplete
         data = { ...structuredClone(captured.penaltyShotLandings[0]), id: Number(url.pathname.split("/").at(-2)), season: 20262027 };
       } else {
         const report = url.pathname.split("/").at(-1);
-        assert.match(url.searchParams.get("cayenneExp"), /^gameId=\d+$/);
-        const rows = reports[report]?.filter(row => String(row.gameId) === url.searchParams.get("cayenneExp").slice(7));
+        assert.equal(reportDate(url), "2026-12-10");
+        const rows = reports[report];
         assert.ok(rows, url.pathname);
         const start = Number(url.searchParams.get("start"));
         const limit = Number(url.searchParams.get("limit"));
         calls.push({ report, start, limit });
         const page = rows.slice(start, start + Math.min(limit, 100));
-        if (report === "summary" && truncateSecondPage) page.pop();
-        data = { total: rows.length + (report === "summary" && changeSecondPageTotal ? 1 : 0), data: page };
+        const secondSummary = report === "summary" && start === 100;
+        if (secondSummary && (truncateSecondPage || changeSecondPageTotal)) page.pop();
+        data = { total: rows.length - (secondSummary && changeSecondPageTotal ? 1 : 0), data: page };
       }
       return { ok: true, json: async () => structuredClone(data) };
     },
@@ -135,14 +152,15 @@ test("expanded NHL reports request each game with equality and reject incomplete
   assert(snapshot.totalsRows.every(row => row.gamesPlayed === 5));
   assert.equal(maximumInFlight, 4);
   for (const report of ["summary", "realtime", "scoringpergame", "penalties"]) {
-    assert.deepEqual(calls.filter(call => call.report === report).map(call => call.start), [0, 0, 0, 0, 0]);
+    assert.deepEqual(calls.filter(call => call.report === report).map(call => call.start), [0, 100]);
   }
-  assert(calls.every(call => call.limit <= 100));
+  assert.deepEqual(calls.filter(call => call.report === "penaltyShots").map(call => call.start), [0]);
+  assert.equal(calls.length, 9);
   truncateSecondPage = true;
-  await assert.rejects(adapter.fetchLiveSnapshot(input), /response is incomplete/);
+  await assert.rejects(adapter.fetchLiveSnapshot(input), { code: "NHL_COMPLETED_SNAPSHOT_INVALID" });
   truncateSecondPage = false;
   changeSecondPageTotal = true;
-  await assert.rejects(adapter.fetchLiveSnapshot(input), /response is incomplete/);
+  await assert.rejects(adapter.fetchLiveSnapshot(input), { code: "NHL_COMPLETED_SNAPSHOT_INVALID" });
 });
 
 function fixture(overrides = {}) {
@@ -169,8 +187,10 @@ function fixture(overrides = {}) {
       const selected = games.filter(game => String(game.id) === u.searchParams.get("cayenneExp").slice(3));
       data = { data: selected, total: selected.length };
     } else if (u.pathname.endsWith("/summary")) {
-      assert.match(u.searchParams.get("cayenneExp"), /^gameId=\d+$/);
-      const selected = rows.filter(row => String(row.gameId) === u.searchParams.get("cayenneExp").slice(7));
+      const gameDate = reportDate(u);
+      const ids = games.filter(game => game.easternStartTime.startsWith(gameDate)).map(game => game.id);
+      const selected = rows.filter(row => ids.includes(row.gameId)).map(row => ({ ...row, gameDate }))
+        .sort((a, b) => a.gameId - b.gameId || a.playerId - b.playerId);
       data = { data: selected, total: selected.length };
     }
     else if (u.pathname.endsWith("/landing")) data = { playerId: 8478000, position: "D", currentTeamId: 13, isActive: true };
@@ -194,7 +214,7 @@ test("NHL completed-game totals exclude live goals, include zero-game catalog pl
   const totals = normalizeStatisticsRows({ rows: result.totalsRows, minimumPlayerCount: 30, sourceUpdatedAtMs: result.totalsSourceUpdatedAtMs });
   assert.equal(totals[0].fantasyPointsHundredths, 350);
   const summaryRequest = new URL(f.calls.find((u) => u.includes("/summary")));
-  assert.equal(summaryRequest.searchParams.get("cayenneExp"), "gameId=2025020001");
+  assert.equal(reportDate(summaryRequest), "2025-10-07");
 });
 
 test("NHL team changes preserve completed old-team points and current-team coverage", async () => {
@@ -232,7 +252,7 @@ for (const pendingBoxState of ["FINAL", "OFF"]) test(`NHL ${pendingBoxState} gam
   assert.equal(pending.observedGameState, "in_progress");
   assert.equal(pending.goals, 0); assert.equal(pending.assists, 0);
   assert.deepEqual(cached.map(entry => entry.gameId), ["2025020001"]);
-  assert.equal(new URL(f.calls.find(url => url.includes("/summary"))).searchParams.get("cayenneExp"), "gameId=2025020001");
+  assert.deepEqual(f.calls.filter(url => url.includes("/summary")).map(url => reportDate(new URL(url))), ["2025-10-07"]);
   const observations = normalizePlayerGameStatisticsRows({ rows: first.playerGameRows, capturedAtMs: first.capturedAtMs });
   normalizePlayerGameCoverageResponse({ requiredPlayers: f.input.requiredPlayers, requiredPlayerGames: [], response: first.playerGameCoverage, observationRows: observations, capturedAtMs: first.capturedAtMs });
   const gameStates = await f.adapter.fetchGameStates({ nhlSeasonKey: "20252026", requestedAtMs: NOW,
@@ -316,19 +336,42 @@ for (const [label, change] of [
   await assert.rejects(f.adapter.fetchLiveSnapshot(f.input));
 });
 
-test("NHL snapshot rejects an equality response containing unrequested live-game points", async () => {
-  const f = fixture({ response: (url, data) => {
-    const response = structuredClone(data);
-    if (url.pathname.endsWith("/summary")) response.data[0].gameId = 2025020002;
-    return { ok: true, json: async () => response };
+test("NHL day reports exclude a live game's skaters even when the provider includes them", async () => {
+  const f = fixture({ change: ({ games, boxes, rows }) => {
+    games[1].easternStartTime = "2025-10-07T22:00:00";
+    boxes.get("2025020002").startTimeUTC = "2025-10-08T02:00:00Z";
+    rows.push(...rows.map(row => ({ ...row, gameId: games[1].id })));
   } });
-  await assert.rejects(f.adapter.fetchLiveSnapshot(f.input), /unrequested game/);
+  const result = await f.adapter.fetchLiveSnapshot(f.input);
+  assert.deepEqual(result.totalsRows[0], { playerId: "8478000", gamesPlayed: 1, goals: 2, assists: 1 });
+  assert.equal(result.playerGameRows.find(row => row.nhlGameId === "2025020002").goals, 0);
+  assert.equal(f.calls.filter(url => url.includes("/summary")).length, 1);
 });
 
-for (const [resource, total] of [["game", 2], ["summary", 101]]) test(`single-game ${resource} rejects oversized coverage without requesting another page`, async () => {
+test("NHL snapshot rejects a row outside the requested Eastern date", async () => {
+  const f = fixture({ response: (url, data) => {
+    const response = structuredClone(data);
+    if (url.pathname.endsWith("/summary")) response.data[0].gameDate = "2025-10-08";
+    return { ok: true, json: async () => response };
+  } });
+  await assert.rejects(f.adapter.fetchLiveSnapshot(f.input), { code: "NHL_COMPLETED_SNAPSHOT_INVALID" });
+});
+
+test("NHL snapshot rejects report rows absent from the season schedule", async () => {
+  const f = fixture({ response: (url, data) => {
+    if (url.pathname.endsWith("/summary")) {
+      data.data.push({ ...data.data[0], gameId: 2025020999 });
+      data.total++;
+    }
+    return { ok: true, json: async () => structuredClone(data) };
+  } });
+  await assert.rejects(f.adapter.fetchLiveSnapshot(f.input), { code: "NHL_COMPLETED_SNAPSHOT_INVALID" });
+});
+
+for (const [resource, total] of [["game", 2], ["summary", 101]]) test(`NHL ${resource} rejects an inconsistent first page without requesting another page`, async () => {
   const f = fixture({ response: (url, data) => ({ ok: true, json: async () =>
     url.pathname.endsWith("/" + resource) ? { ...data, total } : structuredClone(data) }) });
-  await assert.rejects(f.adapter.fetchLiveSnapshot(f.input), /single-game response exceeded/);
+  await assert.rejects(f.adapter.fetchLiveSnapshot(f.input), { code: "NHL_COMPLETED_SNAPSHOT_INVALID" });
   assert(f.calls.filter(uri => new URL(uri).origin === "https://api.nhle.com")
     .every(uri => new URL(uri).searchParams.get("start") === "0"));
   assert.equal(f.calls.filter(uri => new URL(uri).pathname.endsWith("/" + resource)).length, resource === "game" ? 2 : 1);

@@ -2728,7 +2728,7 @@ test("an expired restored completed-game occurrence replays once through the rea
   const requests = [];
   const game = { id: 2027020001, season: 20272028, gameType: 2, easternStartTime: "2027-10-10T17:00:00",
     homeTeamId: 13, visitingTeamId: 16, gameStateId: 7 };
-  const skaters = Array.from({ length: 36 }, (_,index) => ({ playerId: 8478000 + index, gameId: game.id,
+  const skaters = Array.from({ length: 36 }, (_,index) => ({ playerId: 8478000 + index, gameId: game.id, gameDate: game.easternStartTime.slice(0, 10),
     homeRoad: index < 18 ? "H" : "R", gamesPlayed: 1, goals: index === 0 ? 2 : 0,
     assists: index === 0 ? 1 : 0, points: index === 0 ? 3 : 0 }));
   const open = () => openDatabase({ databasePath: workPath, environment: "test" }).database;
@@ -2743,7 +2743,8 @@ test("an expired restored completed-game occurrence replays once through the rea
         assert.equal(url.searchParams.get("start"), "0");
         const games = url.pathname === "/stats/rest/en/game";
         assert.ok(games || url.pathname === "/stats/rest/en/skater/summary");
-        assert.equal(url.searchParams.get("cayenneExp"), games ? "id=2027020001" : "gameId=2027020001");
+        assert.equal(url.searchParams.get("cayenneExp"), games ? "id=2027020001" :
+          'gameDate<="2027-10-10 23:59:59" and gameDate>="2027-10-10" and gameTypeId=2');
         const data = games ? [game] : skaters;
         return { ok: true, json: async () => ({ total: data.length, data: structuredClone(data) }) };
       } });
@@ -2814,7 +2815,7 @@ test("reviewed statistics recovery executes only its exact occurrence in a new h
   } finally { reader.close(); }
   const requests = [];
   const game = { id: 2027020001,season: 20272028,gameType: 2,easternStartTime: "2027-10-10T17:00:00",homeTeamId: 13,visitingTeamId: 16,gameStateId: 7 };
-  const skaters = Array.from({ length: 36 },(_,index) => ({ playerId: 8478000+index,gameId: game.id,homeRoad: index<18?"H":"R",
+  const skaters = Array.from({ length: 36 },(_,index) => ({ playerId: 8478000+index,gameId: game.id,gameDate: game.easternStartTime.slice(0,10),homeRoad: index<18?"H":"R",
     gamesPlayed: 1,goals: index===0?2:0,assists: index===0?1:0,points: index===0?3:0 }));
   const fetchImpl = async uri => {
     const url = new URL(uri); requests.push(url.href);

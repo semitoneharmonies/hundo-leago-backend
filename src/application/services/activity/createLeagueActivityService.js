@@ -91,6 +91,7 @@ function createLeagueActivityService({
       limit: page.limit,
       cursor: page.cursor,
       category: page.category,
+      teamId: page.teamId,
       viewerUserId: authority.actorUserId,
       viewerMembershipId: authority.membershipId,
     });

@@ -5,7 +5,7 @@ const { normalizeExpandedReports } = require("../../src/infrastructure/nhl/norma
 const { calculateExpandedScore, emptyScoringStats, CATEGORY_KEYS } = require("../../src/domain/statistics/expandedScoringPolicy");
 const captured = require("../fixtures/nhlExpandedScoringGames.json").games.find(game => game.gameId === 2025020477);
 
-function fixture({ changeReport = (_resource, data) => data } = {}) {
+function fixture({ rejectReport = () => false, changeReport = (_resource, data) => data } = {}) {
   const reports = structuredClone(captured);
   const landing = reports.penaltyShotLandings[0];
   const lineup = { ...landing, gameState: "FUT", rosterSpots: [] };
@@ -42,13 +42,20 @@ function fixture({ changeReport = (_resource, data) => data } = {}) {
     else if (last === "landing") data = landings.get(url.pathname.split("/").at(-2));
     else {
       let rows = last === "game" ? states : reports[last];
-      const expression = url.searchParams.get("cayenneExp"), property = last === "game" ? "id" : "gameId";
-      // The separate season-ranking fixture retains its aggregate contract.
-      if (!expression.startsWith("seasonId=")) {
-        const match = expression.match(new RegExp("^" + property + "=([1-9]\\d{0,12})$"));
-        if (!match) return { ok: false, status: 400, json: async () => ({ message: "Invalid filter" }) };
-        rows = rows.filter(row => String(row[property]) === match[1]);
+      const expression = url.searchParams.get("cayenneExp");
+      if (last === "game") {
+        const match = expression.match(/^id=([1-9]\d{0,12})$/);
+        if (!match) return { ok: false, status: 400 };
+        rows = rows.filter(row => String(row.id) === match[1]);
+      } else if (!expression.startsWith("seasonId=")) {
+        // Reproduce the NHL rejection of gameId filters and out-of-order dates.
+        if (expression !== 'gameDate<="2025-12-10 23:59:59" and gameDate>="2025-12-10" and gameTypeId=2') {
+          return { ok: false, status: 400 };
+        }
+        rows = rows.map(row => ({ ...row, gameDate: day.date }))
+          .sort((a, b) => a.gameId - b.gameId || a.playerId - b.playerId);
       }
+      if (rejectReport(last)) return { ok: false, status: 400 };
       data = changeReport(last, { data: rows, total: rows.length }, url);
     }
     return { ok: true, json: async () => structuredClone(data) };
@@ -69,7 +76,7 @@ function addCompletedGame(f) {
   return later;
 }
 
-test("Daily collects each game and all five categories using equality-only queries shared across concurrent rooms", async () => {
+test("Daily shares one date report per category and exact game states across concurrent rooms", async () => {
   const f = fixture(), slate = await f.feed.getSlate(f.day.date), later = addCompletedGame(f);
   f.advance();
   const [scores, concurrent] = await Promise.all([f.feed.getScores(slate), f.feed.getScores(slate)]);
@@ -78,8 +85,9 @@ test("Daily collects each game and all five categories using equality-only queri
   const ids = [String(f.landing.id), String(later.id)].sort();
   for (const resource of ["game", "summary", "realtime", "scoringpergame", "penalties", "penaltyShots"]) {
     const requests = f.requests.filter(url => url.pathname.endsWith("/" + resource));
-    const property = resource === "game" ? "id" : "gameId";
-    assert.deepEqual(requests.map(url => url.searchParams.get("cayenneExp")).sort(), ids.map(id => property + "=" + id));
+    const expected = resource === "game" ? ids.map(id => "id=" + id) :
+      ['gameDate<="2025-12-10 23:59:59" and gameDate>="2025-12-10" and gameTypeId=2'];
+    assert.deepEqual(requests.map(url => url.searchParams.get("cayenneExp")).sort(), expected);
     for (const url of requests) {
       assert.equal(url.searchParams.get("start"), "0");
       assert.equal(url.searchParams.get("limit"), "100");
@@ -91,11 +99,11 @@ test("Daily collects each game and all five categories using equality-only queri
   }
   const requestCount = f.requests.length;
   assert.deepEqual(await f.feed.getScores(slate), scores);
-  assert.equal(f.requests.length, requestCount, "complete results retain the existing cache instead of refetching equality queries");
+  assert.equal(f.requests.length, requestCount, "complete results retain the existing cache instead of refetching reports");
   assert.ok(Object.values(scores.playerStatsById).every(row => row.gamesCollected === 2 && row.statsStatus === "collected"));
 });
 
-test("Daily rejects wrong-game responses and incomplete pages from every equality endpoint", async t => {
+test("Daily rejects unscheduled games and incomplete pages for every category and game state", async t => {
   for (const resource of ["game", "summary", "realtime", "scoringpergame", "penalties", "penaltyShots"]) {
     for (const fault of ["wrong game", "partial page"]) await t.test(resource + ": " + fault, async () => {
       const f = fixture({ changeReport: (name, page) => {
@@ -123,11 +131,12 @@ test("equality metadata still requires the scheduled season, game type, clubs an
   });
 });
 
-test("a failed later equality request publishes no partial proof and retains bounded failure caching", async () => {
+test("a failed date report publishes no partial proof and retains bounded failure caching", async () => {
   let incomplete = true;
-  const f = fixture({ changeReport: (name, page, url) => incomplete && name === "penalties" &&
-    url.searchParams.get("cayenneExp") === "gameId=" + (f.landing.id + 1) ? { ...page, total: page.total + 1 } : page });
-  const slate = await f.feed.getSlate(f.day.date), later = addCompletedGame(f);
+  const f = fixture({ changeReport: (name, page) => incomplete && name === "penalties" ?
+    { ...page, total: page.total + 1 } : page });
+  const slate = await f.feed.getSlate(f.day.date);
+  addCompletedGame(f);
   f.advance();
   slate.games = (await f.feed.getSchedule(f.day.date)).games;
   await assert.rejects(f.feed.getScores(slate), { code: "HUNDO_DAILY_FEED_UNAVAILABLE" });
@@ -141,8 +150,45 @@ test("a failed later equality request publishes no partial proof and retains bou
   f.setNow(f.nowMs() + 15_001);
   assert.equal((await f.feed.getScores(slate)).final, true);
   for (const game of slate.games) assert.ok(f.feed.readCollectedGame(game));
-  assert.equal(f.requests.filter(url => url.pathname.endsWith("/penalties") &&
-    url.searchParams.get("cayenneExp") === "gameId=" + later.id).length, 2);
+  assert.equal(f.requests.filter(url => url.pathname.endsWith("/penalties")).length, 2);
+});
+
+test("date reports include a later game but its rows are ignored until the next official check", async () => {
+  const f = fixture(), slate = await f.feed.getSlate(f.day.date);
+  const later = addCompletedGame(f);
+  f.states[1].gameStateId = 6;
+  f.advance();
+  const games = (await f.feed.getSchedule(f.day.date)).games;
+  const first = await f.feed.getScores(slate);
+  assert.equal(first.final, false);
+  assert.ok(f.feed.readCollectedGame(games[0]));
+  assert.equal(f.feed.readCollectedGame(games[1]), null);
+  assert.ok(!f.calls.some(path => path.includes("/" + later.id + "/boxscore")));
+  assert.ok(Object.values(first.playerStatsById).every(p => p.gamesCollected === 1 && p.statsStatus === "partial"));
+  f.states[1].gameStateId = 7;
+  f.setNow(f.nowMs() + 60_001);
+  const final = await f.feed.getScores(slate);
+  assert.equal(final.final, true);
+  assert.ok(f.feed.readCollectedGame(games[1]));
+  for (const player of slate.players) assert.equal(final.pointsByPlayerId[player.id], 2 * first.pointsByPlayerId[player.id]);
+});
+
+test("HTTP 400 on skater reports backs off across rooms then retries without publishing partial proof", async () => {
+  let rejected = true;
+  const f = fixture({ rejectReport: name => name === "summary" && rejected });
+  const slate = await f.feed.getSlate(f.day.date);
+  const failure = { code: "HUNDO_DAILY_FEED_UNAVAILABLE", status: 503, nhlRequestRejected: true };
+  await assert.rejects(f.feed.getScores(slate), failure);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.feed.readCollectedGame(slate.games[0]), null);
+  rejected = false;
+  f.setNow(f.nowMs() + 4 * 60_000);
+  await assert.rejects(f.feed.getScores(structuredClone(slate)), failure);
+  assert.equal(f.calls.filter(path => path.endsWith("/summary")).length, 1);
+  f.setNow(f.nowMs() + 60_000);
+  assert.equal((await f.feed.getScores(slate)).final, true);
+  assert.ok(f.feed.readCollectedGame(slate.games[0]));
+  assert.equal(f.calls.filter(path => path.endsWith("/summary")).length, 2);
 });
 
 test("malformed saved game IDs are rejected before constructing any stats filter", async () => {

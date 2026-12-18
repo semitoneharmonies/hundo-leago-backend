@@ -107,7 +107,7 @@ test("NHL completed-game source carries an accelerated week through locks, late 
   const final=(game)=>now >= (game.id === 2026020004 ? END + 10 * HOUR : game.startsAtMs+3*HOUR);
   const stats=(game)=>catalog.map((player,i)=>{
     const goals = game.id === 2026020004 ? (i < 18 ? 0 : 2) : game.goals;
-    return { playerId:Number(player.providerPlayerId),gameId:game.id,homeRoad:i<18?"H":"R",gamesPlayed:1,goals,assists:game.assists,points:goals+game.assists };
+    return { playerId:Number(player.providerPlayerId),gameId:game.id,gameDate:game.easternStartTime.slice(0,10),homeRoad:i<18?"H":"R",gamesPlayed:1,goals,assists:game.assists,points:goals+game.assists };
   });
   const fetchImpl=async(uri)=>{
     calls+=1;
@@ -118,8 +118,9 @@ test("NHL completed-game source carries an accelerated week through locks, late 
     if(schedule)data=schedule;
     else if(url.pathname.endsWith("/game")){const selected=currentGames.filter(game=>String(game.id)===url.searchParams.get("cayenneExp").slice(3));data={data:selected,total:selected.length};}
     else if(url.pathname.endsWith("/summary")) {
-      const selected=url.searchParams.get("cayenneExp").match(/\d{10}/g).map(Number);
-      const rows=games.filter((game)=>selected.includes(game.id)).flatMap(stats).sort((a,b)=>a.playerId-b.playerId||a.gameId-b.gameId);
+      const selected=/^gameDate<="(\d{4}-\d{2}-\d{2}) 23:59:59" and gameDate>="\1" and gameTypeId=2$/.exec(url.searchParams.get("cayenneExp"));
+      assert.ok(selected);
+      const rows=games.filter(game=>game.easternStartTime.startsWith(selected[1])).flatMap(stats).sort((a,b)=>a.gameId-b.gameId||a.playerId-b.playerId);
       const start=Number(url.searchParams.get("start"));data={data:rows.slice(start,start+100),total:rows.length};
     } else if(url.pathname.endsWith("/landing")) {const id=Number(url.pathname.split("/").at(-2));data={playerId:id,position:"D",currentTeamId:id<8478018?13:16,isActive:true};}
     else {const game=games.find((row)=>String(row.id)===url.pathname.split("/").at(-2));const rows=stats(game);data={id:game.id,season:20262027,gameType:2,startTimeUTC:new Date(game.startsAtMs).toISOString(),homeTeam:{id:13},awayTeam:{id:16},gameState:now>=game.startsAtMs+3*HOUR?"OFF":now>=game.startsAtMs?"LIVE":"FUT",gameScheduleState:"OK",playerByGameStats:{homeTeam:{forwards:rows.slice(0,18),defense:[]},awayTeam:{forwards:rows.slice(18),defense:[]}}};}

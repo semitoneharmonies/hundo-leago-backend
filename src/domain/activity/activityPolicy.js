@@ -94,7 +94,7 @@ function validatePageInput(input = {}) {
 
 function validateActivityPageInput(input = {}) {
   const keys = Object.keys(input).sort();
-  if (keys.some((key) => !["category", "cursor", "limit"].includes(key))) {
+  if (keys.some((key) => !["category", "cursor", "limit", "teamId"].includes(key))) {
     fail(ACTIVITY_CODES.inputInvalid);
   }
   const category = input.category ?? "all";
@@ -105,6 +105,7 @@ function validateActivityPageInput(input = {}) {
     limit: pageSize(input.limit),
     cursor: decodeCursor(input.cursor),
     category,
+    ...(input.teamId === undefined ? {} : { teamId: stableId(input.teamId) }),
   });
 }
 

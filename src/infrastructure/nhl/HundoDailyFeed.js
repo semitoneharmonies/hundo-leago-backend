@@ -3,6 +3,7 @@ const { createDailyPoolRanker } = require("./createDailyPoolRanker");
 const { vancouverDate } = require("../../daily/vancouverDate");
 const { normalizeExpandedReports } = require("./normalizeExpandedReports");
 const { easternStart } = require("./NhlCompletedGameAdapter");
+const { readNhlGameReports } = require("./readNhlGameReports");
 const { eligibleGames, SLATE_SELECTION_VERSION } = require("../../daily/dailySchedule");
 
 const WEB = "https://api-web.nhle.com/v1";
@@ -14,8 +15,10 @@ const positions = { C: "C", L: "LW", R: "RW", D: "D" };
 const completedIdentityFields = ["id", "season", "gameType", "startsAtMs", "homeTeamId", "awayTeamId", "homeTeam", "awayTeam"];
 const completedIdentity = game => JSON.stringify(completedIdentityFields.map(key => game[key]));
 
-function unavailable() {
-  return Object.assign(new Error("Daily is waiting for complete NHL data."), { code: "HUNDO_DAILY_FEED_UNAVAILABLE", status: 503 });
+function unavailable(rejected = false) {
+  const error = Object.assign(new Error("Daily is waiting for complete NHL data."), { code: "HUNDO_DAILY_FEED_UNAVAILABLE", status: 503 });
+  if (rejected) Object.defineProperty(error, "nhlRequestRejected", { value: true });
+  return error;
 }
 function check(condition) {
   if (!condition) throw unavailable();
@@ -65,9 +68,10 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
         check(new URL(response.headers.get("location"), url).href === expectedRedirect);
         response = await fetchImpl(expectedRedirect, { ...options, redirect: "error" });
       }
+      if (response.status === 400) throw unavailable(true);
       check(response.ok);
       return await response.json();
-    } catch { throw unavailable(); }
+    } catch (error) { throw unavailable(error?.nhlRequestRejected === true); }
     finally {
       if (queue.length) queue.shift()();
       else active--;
@@ -77,7 +81,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
   async function cached(key, ttl, load) {
     const hit = cache.get(key);
     if (hit && hit.until > nowMs()) {
-      if (hit.failed) throw unavailable();
+      if (hit.failed) throw unavailable(hit.rejected);
       return hit.value;
     }
     if (pending.has(key)) return pending.get(key);
@@ -87,9 +91,12 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
         const value = await load();
         cache.set(key, { value, until: nowMs() + ttl });
         return value;
-      } catch {
-        cache.set(key, { failed: true, until: nowMs() + 15_000 });
-        throw unavailable();
+      } catch (error) {
+        // Repeating a rejected stats query for each room cannot repair its format.
+        const rejected = error?.nhlRequestRejected === true;
+        const retryMs = rejected && key.startsWith("stats:") ? 5 * MINUTE : 15_000;
+        cache.set(key, { failed: true, rejected, until: nowMs() + retryMs });
+        throw unavailable(rejected);
       } finally {
         while (cache.size > 256) cache.delete(cache.keys().next().value);
       }
@@ -106,7 +113,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
       const body = await json(WEB + "/schedule/" + date);
       const nextDate = new Date(midnight + DAY).toISOString().slice(0, 10);
       const games = [];
-      const ids = new Set();
+      const ids = new Set(), scheduledIds = new Set();
       // The NHL groups games by its Eastern calendar. The Vancouver date can extend into the next group.
       for (const dayLabel of [date, nextDate]) {
         const day = body?.gameWeek?.find(row => row.date === dayLabel);
@@ -115,6 +122,8 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
           if (![1, 2, 3].includes(raw.gameType)) continue;
           const startsAtMs = Date.parse(raw.startTimeUTC);
           check(Number.isSafeInteger(startsAtMs));
+          // Date reports can also include games outside this Vancouver slate.
+          scheduledIds.add(nhlId(raw.id));
           if (vancouverDate(startsAtMs) !== date) continue;
           const id = nhlId(raw.id), season = String(raw.season);
           const homeTeam = raw.homeTeam?.abbrev, awayTeam = raw.awayTeam?.abbrev;
@@ -132,13 +141,13 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
       // Only a completed, validated provider response renews this timestamp.
       recentSchedules.set(date, { games, checkedAt: nowMs() });
       while (recentSchedules.size > 16) recentSchedules.delete(recentSchedules.keys().next().value);
-      return games;
+      return { games, scheduledIds };
     });
   }
 
   async function getSchedule(date, { allowRecentOnFailure = false } = {}) {
     let scheduled;
-    try { scheduled = await dayGames(date); }
+    try { scheduled = (await dayGames(date)).games; }
     catch (error) {
       const recent = recentSchedules.get(date);
       // A brief NHL outage must not interrupt an established auction. Creation
@@ -235,37 +244,29 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
     return { ...schedule, players };
   }
 
-  async function report(resource, ids) {
-    const schedule = resource === "game";
-    const property = schedule ? "id" : "gameId";
+  async function gameStates(ids) {
     const gameIds = ids.map(nhlId);
     check(gameIds.length > 0 && gameIds.length <= 64 && new Set(gameIds).size === gameIds.length);
     const rows = [];
-    // NHL game lookups reject batch filters. Fetch each game with equality,
-    // retaining the shared request limit and complete-batch cache.
+    // NHL state metadata still requires exact game IDs. Share across overlapping rooms.
     for (const id of gameIds) {
-      const query = new URLSearchParams({ cayenneExp: property + "=" + id, start: "0", limit: "100",
-        sort: JSON.stringify((schedule ? ["id"] : ["gameId", "playerId"]).map(property => ({ property, direction: "ASC" }))) });
-      if (!schedule) {
-        query.set("isAggregate", "false");
-        query.set("isGame", "true");
-      }
-      const page = await json(STATS + "/" + resource + "?" + query);
-      // One game's reports fit in one page. Never accept a partial page or a
-      // provider response that silently ignored the requested game identity.
-      check(Array.isArray(page?.data) && Number.isSafeInteger(page.total) && page.total >= 0 &&
-        page.data.length === page.total && page.total <= 100 &&
-        (!schedule || page.total === 1) && page.data.every(row => String(row?.[property]) === id));
-      rows.push(...page.data);
+      rows.push(await cached("state:" + id, MINUTE, async () => {
+        const query = new URLSearchParams({ cayenneExp: "id=" + id, start: "0", limit: "100",
+          sort: JSON.stringify([{ property: "id", direction: "ASC" }]) });
+        const page = await json(STATS + "/game?" + query);
+        check(page?.total === 1 && Array.isArray(page.data) && page.data.length === 1 &&
+          String(page.data[0]?.id) === id);
+        return page.data[0];
+      }));
     }
     return rows;
   }
 
-  async function completedStats(games) {
-    const ids = games.map(game => game.id);
+  async function completedStats(games, scheduledIds) {
     return cached("stats:" + games.map(completedIdentity).join(","), 5 * MINUTE, async () => {
       const [summary, realtime, scoring, penalties, penaltyShots] = await Promise.all(
-        ["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].map(resource => report("skater/" + resource, ids)));
+        ["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].map(name =>
+          readNhlGameReports({ resource: "skater/" + name, games, json, scheduledIds })));
       const shotGames = new Set(penaltyShots.filter(row => row.penaltyShotsGoals > 0).map(row => String(row.gameId)));
       const penaltyShotLandings = [];
       for (const id of shotGames) {
@@ -302,7 +303,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
   }
 
   async function getScores(slate) {
-    const current = await dayGames(slate.date);
+    const { games: current, scheduledIds } = await dayGames(slate.date);
     const byId = new Map(slate.games.map(game => [game.id, game]));
     const frozen = slate.selectionVersion === SLATE_SELECTION_VERSION;
     for (const game of current) if (!frozen || byId.has(game.id)) byId.set(game.id, game);
@@ -316,7 +317,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
     let final = true;
     if (games.length) {
       const ids = games.map(game => game.id);
-      const gameRows = await cached("states:" + ids.join(","), MINUTE, () => report("game", ids));
+      const gameRows = await gameStates(ids);
       const official = new Map(gameRows.map(row => [String(row.id), row]));
       check(official.size === gameRows.length && official.size === games.length);
       for (const game of games) {
@@ -338,8 +339,8 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
     const players = new Map(slate.players.map(player => [player.id, player]));
     const pointsByPlayerId = Object.fromEntries([...players.keys()].map(id => [id, 0]));
     const collectedStats = Object.fromEntries([...players.keys()].map(id => [id, emptyScoringStats()]));
-    for (let i = 0; i < completed.length; i += 2) {
-      for (const { playerId, gameId, stats } of await completedStats(completed.slice(i, i + 2))) {
+    if (completed.length) {
+      for (const { playerId, gameId, stats } of await completedStats(completed, scheduledIds)) {
         const player = players.get(playerId);
         if (player && (!frozen || player.gameIds?.includes(gameId))) {
           pointsByPlayerId[playerId] += calculateExpandedScore(stats, player.position === "D" ? "D" : "F").fantasyPointsHundredths;
@@ -358,7 +359,7 @@ function createHundoDailyFeed({ fetchImpl = fetch, nowMs = Date.now, timeoutMs =
         statsStatus, gamesCollected, gamesExpected, collectedGameIds }];
     }));
     // Publish whole-game evidence only after every required report, boxscore and
-    // score calculation succeeds. A failed later batch must publish no partial proof.
+    // score calculation succeeds. A failed page must publish no partial proof.
     const checkedAtMs = nowMs();
     for (const game of completed) {
       const key = completedIdentity(game);

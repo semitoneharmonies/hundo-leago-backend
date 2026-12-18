@@ -22,10 +22,10 @@ function tradedFixture({ providerPlayerId = "8477409", omitOldBoxEntry = false }
   ];
   const reports = new Map(games.map((game) => [String(game.id), Object.fromEntries(
     ["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].map((report) => [report,
-      captured[report].map((row) => ({ ...row, gameId: game.id,
+      captured[report].map((row) => ({ ...row, gameId: game.id, gameDate: game.easternStartTime.slice(0, 10),
         teamAbbrev: row.homeRoad === "H" ? (game.homeTeamId === 13 ? "FLA" : "TBL") : "CHI",
         opponentTeamAbbrev: row.homeRoad === "H" ? "CHI" : (game.homeTeamId === 13 ? "FLA" : "TBL"),
-      })),
+      })).sort((a, b) => a.playerId - b.playerId),
     ])
   )]));
   const calls = [], cache = new Map();
@@ -65,9 +65,13 @@ function tradedFixture({ providerPlayerId = "8477409", omitOldBoxEntry = false }
         const report = url.pathname.split("/").at(-1);
         assert.ok(["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].includes(report), url.pathname);
         const expression = url.searchParams.get("cayenneExp");
-        assert.match(expression, /^gameId=202602000[12]$/);
+        const game = games.find(candidate => {
+          const date = candidate.easternStartTime.slice(0, 10);
+          return expression === 'gameDate<="' + date + ' 23:59:59" and gameDate>="' + date + '" and gameTypeId=2';
+        });
+        assert.ok(game, expression);
         assert.equal(url.searchParams.get("start"), "0");
-        const rows = reports.get(expression.slice(7))[report];
+        const rows = reports.get(String(game.id))[report];
         body = { total: rows.length, data: rows };
       }
       return { ok: true, json: async () => structuredClone(body) };

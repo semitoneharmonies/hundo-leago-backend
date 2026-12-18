@@ -32,6 +32,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
   const displaySchedules = new Map();
   let store, timer, maintenance, notificationDelivery, pushDelivery, stopped = false;
   let nextScoring = 0;
+  let nextRejectionLog = 0;
   let nextSlateRefresh = 0;
 
   const logFailure = (operation) => logger?.error?.("daily.operation_failed", { code: "DAILY_RETRY", operation });
@@ -211,6 +212,7 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     if (clock() < nextScoring) return;
     nextScoring = clock() + MINUTE;
     const reports = new Map();
+    let rejected = false, failed = false;
     for (const room of [...current.listScoringRooms(), ...current.listStatsHydrationRooms()]) {
       if (stopped) return;
       try {
@@ -220,7 +222,19 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
           current.updateScores({ roomId: room.id, ...report, hydrateStatsOnly: room.hydrateStatsOnly === true });
           if (report.final) publishChatChange(room.id);
         }
-      } catch { logFailure("scoring"); }
+      } catch (error) {
+        failed = true;
+        if (error?.nhlRequestRejected === true) rejected = true;
+        else logFailure("scoring");
+      }
+    }
+    // One signal for an ongoing provider rejection, without room data or URLs.
+    if (!failed && reports.size && nextRejectionLog) {
+      nextRejectionLog = 0;
+      logger?.info?.("daily.scoring_feed_recovered", { operation: "scoring" });
+    } else if (rejected && clock() >= nextRejectionLog) {
+      nextRejectionLog = clock() + 30 * MINUTE;
+      logger?.error?.("daily.operation_failed", { code: "DAILY_NHL_REQUEST_REJECTED", operation: "scoring" });
     }
   }
   function sendNotifications(current) {

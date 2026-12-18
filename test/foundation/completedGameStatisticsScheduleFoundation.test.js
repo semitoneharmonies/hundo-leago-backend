@@ -127,3 +127,27 @@ test("a running refresh prevents another occurrence from claiming the same sourc
   assert.ok(store.claim({ occurrenceKey: `20262027:${now-1800000}`, scheduledForMs: now-1800000, nowMs: now-1, owner: "worker-a" }));
   assert.equal(store.claim({ occurrenceKey: `20262027:${now}`, scheduledForMs: now, nowMs: now, owner: "worker-b" }), null);
 });
+
+test("provider failures are visible without extra attempts or raw errors and a successful job clears the warning", async t => {
+  const { repository: store } = repository(t);
+  let now = Date.parse("2026-12-18T05:00:00Z"), calls = 0;
+  const logs = [], log = (...args) => logs.push(args);
+  const job = createRunCompletedGameStatisticsJob({ repository: store, nhlSeasonKey: "20262027",
+    clock: { nowMs: () => now }, frequentRefreshEnabled: true, isGameRefreshWindow: () => true,
+    logger: { info: log, warn: log, error: log }, statisticsService: { async refresh() {
+      if (++calls === 3) return { refreshId: "accepted" };
+      throw Object.assign(new Error("private details"), { code: "LIVE_STATISTICS_PROVIDER_FAILED",
+        cause: { code: "NHL_COMPLETED_REQUEST_REJECTED" } });
+    } } });
+  assert.equal((await job.run()).status, "failed");
+  assert.equal((await job.run()).status, "skipped");
+  now += 15 * 60_000;
+  assert.equal((await job.run()).status, "failed");
+  now += 15 * 60_000;
+  assert.equal((await job.run()).status, "succeeded");
+  assert.equal(calls, 3);
+  assert.deepEqual(logs, [
+    ["statistics.collection_failed", { code: "NHL_COMPLETED_REQUEST_REJECTED", failures: 1 }],
+    ["statistics.collection_recovered", { failures: 2 }],
+  ]);
+});

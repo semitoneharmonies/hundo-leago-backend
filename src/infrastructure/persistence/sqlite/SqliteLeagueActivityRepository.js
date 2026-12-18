@@ -84,6 +84,56 @@ function createSqliteLeagueActivityRepository({ database } = {}) {
         THEN 'competition'
       ELSE 'other'
     END`;
+    // Resolve participation before the cursor limit. Do not infer a team
+    // from today's manager, a summary, or a private proposal's original terms.
+    const thirdTeam = database.pragma("user_version", { simple: true }) >= 64
+      ? `OR EXISTS (
+          SELECT 1 FROM trade_participants AS participant
+          WHERE participant.league_id = trade.league_id
+            AND participant.trade_id = trade.id AND participant.team_id = @teamId
+        )`
+      : "";
+    const tradeInvolvement = `SELECT
+        @teamId IN (trade.proposing_team_id, trade.receiving_team_id) ${thirdTeam}
+      FROM trades AS trade
+      WHERE trade.league_id = activity.league_id AND trade.id = activity.related_id`;
+    // Imported public completions may have only the activity snapshot.
+    const historicalTrade = `activity.event_type IN (
+        'trade_completed', 'trade_reversed', 'trade_correction_required'
+      ) AND (
+        activity.team_id = @teamId
+        OR json_extract(activity.metadata_json, '$.proposingTeamId') = @teamId
+        OR json_extract(activity.metadata_json, '$.receivingTeamId') = @teamId
+        OR EXISTS (SELECT 1 FROM json_each(activity.metadata_json, '$.participantTeamIds')
+          WHERE value = @teamId)
+        OR EXISTS (SELECT 1 FROM json_each(activity.metadata_json, '$.participants')
+          WHERE type = 'object' AND value ->> 'teamId' = @teamId)
+        OR EXISTS (SELECT 1 FROM json_each(activity.metadata_json, '$.teams')
+          WHERE type = 'object' AND (value ->> 'teamId' = @teamId OR value ->> 'id' = @teamId))
+        OR EXISTS (SELECT 1 FROM json_each(activity.metadata_json, '$.assets')
+          WHERE type = 'object' AND (value ->> 'sourceTeamId' = @teamId OR value ->> 'destinationTeamId' = @teamId))
+      )`;
+    const teamFilter = `@teamId IS NULL OR (
+      EXISTS (SELECT 1 FROM teams WHERE league_id = @leagueId AND id = @teamId)
+      AND CASE
+        WHEN activity.related_type = 'trade' THEN COALESCE(
+          (${tradeInvolvement}), ${historicalTrade}
+        )
+        WHEN activity.team_id = @teamId THEN 1
+        WHEN activity.related_type IS NULL AND (${historicalTrade}) THEN 1
+        WHEN activity.event_type IN ('commissioner_roster_corrected', 'commissioner_contract_corrected')
+          THEN json_extract(activity.metadata_json, '$.before.teamId') = @teamId
+            OR json_extract(activity.metadata_json, '$.after.teamId') = @teamId
+        WHEN activity.event_type IN ('auction_signing_completed', 'free_agent_draft_player_awarded')
+          THEN json_extract(activity.metadata_json, '$.teamId') = @teamId
+            OR json_extract(activity.metadata_json, '$.winner.teamId') = @teamId
+            OR EXISTS (SELECT 1 FROM json_each(activity.metadata_json, '$.rankedBids')
+              WHERE type = 'object' AND value ->> 'teamId' = @teamId)
+            OR EXISTS (SELECT 1 FROM json_each(activity.metadata_json, '$.bidHistory')
+              WHERE type = 'object' AND value ->> 'teamId' = @teamId)
+        ELSE 0
+      END
+    )`;
     listFirstStatement = database.prepare(`
       SELECT ${columns}
       FROM league_activity AS activity
@@ -99,6 +149,7 @@ function createSqliteLeagueActivityRepository({ database } = {}) {
         AND (activity.event_type <> 'free_agent_draft_player_awarded'
           OR activity.related_type = 'auction_resolution')
         AND (@category = 'all' OR (${category}) = @category)
+        AND (${teamFilter})
       ORDER BY activity.occurred_at_ms DESC, activity.id DESC
       LIMIT @fetchLimit
     `);
@@ -117,6 +168,7 @@ function createSqliteLeagueActivityRepository({ database } = {}) {
         AND (activity.event_type <> 'free_agent_draft_player_awarded'
           OR activity.related_type = 'auction_resolution')
         AND (@category = 'all' OR (${category}) = @category)
+        AND (${teamFilter})
         AND (
           activity.occurred_at_ms < @cursorOccurredAtMs
           OR (
@@ -135,11 +187,12 @@ function createSqliteLeagueActivityRepository({ database } = {}) {
   }
 
   return Object.freeze({
-    listPage({ leagueId, limit, cursor, category = "all", viewerUserId, viewerMembershipId } = {}) {
+    listPage({ leagueId, limit, cursor, teamId = null, category = "all", viewerUserId, viewerMembershipId } = {}) {
       const parameters = {
         leagueId: stableId(leagueId),
         fetchLimit: safeLimit(limit) + 1,
         category: safeCategory(category),
+        teamId: teamId === null ? null : stableId(teamId),
         ...(cursor
           ? {
               cursorOccurredAtMs: cursor.occurredAtMs,

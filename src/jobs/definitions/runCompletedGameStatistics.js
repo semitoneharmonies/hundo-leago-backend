@@ -19,6 +19,25 @@ function latestEveningOccurrence(nowMs, times = EVENING_TIMES) {
 function createRunCompletedGameStatisticsJob({ repository, statisticsService, nhlSeasonKey, clock, frequentRefreshEnabled = false, isGameRefreshWindow, hasPendingGames = () => false, afterRefresh = async () => {}, afterMaintenance = async () => {}, logger = console, owner = randomUUID() } = {}) {
   if (!repository?.claim || !repository?.assertLease || !repository?.complete || !statisticsService?.refresh || !clock?.nowMs || !/^\d{8}$/.test(nhlSeasonKey)) throw new TypeError("The completed-game scheduler requires durable storage, statistics and season context.");
   if (frequentRefreshEnabled && (typeof isGameRefreshWindow !== "function" || typeof hasPendingGames !== "function")) throw new TypeError("Frequent statistics require game schedule and pending-statistics readers.");
+  // Observe the existing refresh. Skipped slots neither retry nor clear an incident.
+  let failures = 0, nextWarning = 0;
+  function observe(error) {
+    try {
+      if (!error) {
+        if (failures) logger.info?.("statistics.collection_recovered", { failures });
+        failures = nextWarning = 0;
+        return;
+      }
+      failures++;
+      const now = clock.nowMs();
+      if (now < nextWarning) return;
+      nextWarning = now + 30 * 60_000;
+      const rejected = error.cause?.code === "NHL_COMPLETED_REQUEST_REJECTED";
+      logger.warn?.("statistics.collection_failed", {
+        code: rejected ? "NHL_COMPLETED_REQUEST_REJECTED" : "NHL_STATISTICS_REFRESH_FAILED", failures,
+      });
+    } catch { /* Diagnostic failures cannot alter the completed lease or scores. */ }
+  }
   return createJobRunner({ name: "statistics:completed_games", logger, async execute() {
     const nowMs = clock.nowMs();
     let scheduledForMs = latestEveningOccurrence(nowMs);
@@ -41,6 +60,7 @@ function createRunCompletedGameStatisticsJob({ repository, statisticsService, nh
     try {
       const result = await statisticsService.refresh({ authorizePersist: () => repository.assertLease(lease, clock.nowMs()) });
       repository.complete({ lease, nowMs: clock.nowMs(), result });
+      observe(null);
       let lateLocks;
       try { lateLocks = await afterRefresh(); }
       catch { lateLocks = { status: "awaiting_data" }; }
@@ -50,6 +70,7 @@ function createRunCompletedGameStatisticsJob({ repository, statisticsService, nh
       return { status: "succeeded", refreshId: result.refreshId, scheduledForMs, lateLocks, maintenance };
     } catch (error) {
       repository.complete({ lease, nowMs: clock.nowMs(), errorCode: error.code || "NHL_STATISTICS_REFRESH_FAILED" });
+      observe(error);
       return { status: "failed", code: error.code || "NHL_STATISTICS_REFRESH_FAILED", scheduledForMs };
     }
   } });

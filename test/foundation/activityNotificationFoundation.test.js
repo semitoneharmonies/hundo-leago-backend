@@ -431,6 +431,75 @@ describe("M5-09 authenticated League Activity", () => {
     assert.deepEqual(runtime.database.serialize(), before);
   });
 
+  test("filters team involvement before pagination, without duplicating events or changing history", (t) => {
+    const runtime = createRuntime(t);
+    const { database } = runtime;
+    const a = uuid(601), b = uuid(602), c = uuid(603), foreign = uuid(604);
+    const addTeam = database.prepare(`
+      INSERT INTO teams (id, league_id, name, name_normalized, status, created_at_ms, updated_at_ms, version)
+      VALUES (?, ?, ?, ?, 'active', 1, 1, 1)
+    `);
+    for (const [index, id] of [a, b, c, foreign].entries()) {
+      addTeam.run(id, id === foreign ? LEAGUE_B : LEAGUE_A, "Team " + index, "team " + index);
+    }
+    function add(id, type, teamId, metadata, relatedType = null, leagueId = LEAGUE_A) {
+      runtime.context.repositories.league_activity.insert({
+        id: uuid(id), league_id: leagueId, season_id: null,
+        event_type: type, actor_user_id: null, actor_authority: "system",
+        team_id: teamId, player_id: null, related_type: relatedType,
+        related_id: relatedType ? uuid(id + 100) : null,
+        display_summary: "Team 0 appears in this text.", reason: null,
+        metadata_json: metadata === null ? null : JSON.stringify(metadata), occurred_at_ms: NOW_MS + 100,
+      });
+    }
+    add(610, "contract_bought_out", a, null);
+    add(611, "trade_completed", b, {
+      proposingTeamId: b, receivingTeamId: a, participantTeamIds: [b, a, c],
+      assets: [{ sourceTeamId: a, destinationTeamId: c }, { sourceTeamId: c, destinationTeamId: a }],
+    }, "trade");
+    add(612, "commissioner_roster_corrected", b, { before: { teamId: a }, after: { teamId: b } });
+    add(613, "auction_signing_completed", b, {
+      rankedBids: [{ teamId: a }, { teamId: b }], bidHistory: [{ teamId: a }, { teamId: c }],
+    }, "auction_resolution");
+    add(614, "trade_reversed", null, { assets: [{ sourceTeamId: c, destinationTeamId: a }] }, "trade");
+    add(615, "trade_completed", null, { proposingTeamId: b, receivingTeamId: c }, "trade");
+    add(616, "team_renamed", b, {});
+    add(617, "roster_moved", a, {});
+    add(618, "trade_proposal_created", null, { proposingTeamId: a }, "trade");
+    add(619, "auction_started", null, { bidHistory: [{ teamId: a }] });
+    add(620, "trade_completed", foreign, { receivingTeamId: a }, "trade", LEAGUE_B);
+    add(621, "trade_completed", null, { proposingTeamId: foreign }, "trade");
+    add(622, "trade_completed", null, { participants: [{ teamId: a }, { teamId: b }] });
+    add(623, "trade_completed", null, { teams: [{ id: a }, { teamId: c }] }, "trade");
+    const before = database.serialize();
+    const changes = database.prepare("SELECT total_changes() AS n").get().n;
+    function read(teamId, category = "all") {
+      const ids = [];
+      let cursor = null;
+      do {
+        const page = runtime.activity.list({ leagueId: LEAGUE_A, authenticated: authenticated(USER_A),
+          query: { teamId, category, limit: 1, cursor } });
+        ids.push(...page.activity.map(item => item.id));
+        cursor = page.page.nextCursor;
+        assert(ids.length < 20);
+      } while (cursor);
+      return ids;
+    }
+    assert.deepEqual(read(a), [623, 622, 614, 613, 612, 611, 610].map(uuid));
+    assert.deepEqual(read(a, "trade"), [623, 622, 614, 611].map(uuid));
+    assert.deepEqual(read(b, "trade"), [622, 615, 611].map(uuid));
+    assert.deepEqual(read(c, "trade"), [623, 615, 614, 611].map(uuid));
+    assert.deepEqual(read(c, "auction"), [uuid(613)]);
+    assert.deepEqual(read(a, "buyout"), [uuid(610)]);
+    assert.deepEqual(read(b, "buyout"), []);
+    assert.deepEqual(read(foreign), []);
+    for (const invalid of ["", "all", null, [a, b], "invalid"]) {
+      assert.throws(() => read(invalid), ActivityPolicyError);
+    }
+    assert.equal(database.prepare("SELECT total_changes() AS n").get().n, changes);
+    assert.deepEqual(database.serialize(), before);
+  });
+
   test("classifies saved contract buyouts before pagination without writes or league leakage", (t) => {
     const runtime = createRuntime(t);
     runtime.database.prepare("INSERT INTO teams (id, league_id, name, name_normalized, status, created_at_ms, updated_at_ms, version) VALUES (?, ?, 'Guelph Storm', 'guelph storm', 'active', 1, 1, 1)").run(uuid(240), LEAGUE_A);
@@ -996,9 +1065,11 @@ describe("M5-09 activity and notification HTTP boundary", () => {
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
     const activityResponse = await fetch(
-      `${baseUrl}/api/v1/leagues/${LEAGUE_A}/activity?limit=2`
+      `${baseUrl}/api/v1/leagues/${LEAGUE_A}/activity?limit=2&category=trade&teamId=${uuid(601)}`
     );
     assert.equal(activityResponse.status, 200);
+    assert.equal(calls[0].input.query.teamId, uuid(601));
+    assert.equal(calls[0].input.query.category, "trade");
     const notificationResponse = await fetch(`${baseUrl}/api/v1/notifications`);
     assert.equal(notificationResponse.status, 200);
     const denied = await fetch(

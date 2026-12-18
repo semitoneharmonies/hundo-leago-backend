@@ -9,11 +9,11 @@ const { createNhlCompletedGameAdapter } = require('../../src/infrastructure/nhl/
 const { seasonScheduleResponse } = require('../helpers/nhlSeasonScheduleFixture');
 const NOW = Date.parse('2026-12-20T12:00:00Z'), HOUR = 3_600_000, DAY = 24 * HOUR;
 
-function fixture(n = 1) {
-  const game = { id: `202602${String(n).padStart(4, '0')}`, startsAtMs: NOW - 20 * DAY + n * HOUR,
+function fixture(n = 1, startsAtMs = NOW - 19 * DAY + n * HOUR, gameDate = '2026-12-01') {
+  const game = { id: `202602${String(n).padStart(4, '0')}`, startsAtMs,
     homeTeamId: '22', awayTeamId: '15', final: true };
   const rows = Array.from({ length: 30 }, (_, i) => ({ playerId: 8478402 + i, gameId: Number(game.id),
-    gamesPlayed: 1, homeRoad: 'H', teamAbbrev: 'EDM', opponentTeamAbbrev: 'WSH', gameDate: '2026-12-01' }));
+    gamesPlayed: 1, homeRoad: 'H', teamAbbrev: 'EDM', opponentTeamAbbrev: 'WSH', gameDate }));
   const entry = { gameId: game.id, ...completedGameEntry({ game, season: '20262027', expanded: true,
     checkedAtMs: NOW - DAY, data: { rows, categories: [] } }) };
   const percentages = rows.map((row, i) => ({ ...row, satPercentage: i === 1 ? 0.473 : 0.488,
@@ -73,13 +73,19 @@ test('report identity, coverage, count and numeric mismatches are rejected indep
 
 function fetchReports(fixtures, calls) {
   return async uri => {
-    const url = new URL(uri), gameId = url.searchParams.get('cayenneExp').slice(7);
+    const url = new URL(uri), query = url.searchParams;
+    const date = query.get('cayenneExp').match(/^gameDate<="(\d{4}-\d{2}-\d{2}) 23:59:59" and gameDate>="\1" and gameTypeId=2$/)?.[1];
+    assert.ok(date);
     assert.equal(url.searchParams.get('isGame'), 'true'); assert.equal(url.searchParams.get('isAggregate'), 'false');
-    assert.match(url.searchParams.get('cayenneExp'), /^gameId=202602\d{4}$/);
-    assert.equal(url.searchParams.get('limit'), '100'); calls.push(uri);
-    const f = fixtures.find(value => value.game.id === gameId);
-    const data = url.pathname.endsWith('/percentages') ? f.percentages : f.shooting;
-    return { ok: true, json: async () => ({ total: data.length, data: structuredClone(data) }) };
+    assert.deepEqual(JSON.parse(query.get('sort')), [{ property: 'gameId', direction: 'ASC' }, { property: 'playerId', direction: 'ASC' }]);
+    assert.equal(query.get('limit'), '100');
+    const start = Number(query.get('start')), report = url.pathname.split('/').at(-1);
+    assert.ok(['percentages', 'summaryshooting'].includes(report));
+    calls.push({ report, date, start });
+    const rows = fixtures.filter(f => f.entry.data.rows[0].gameDate === date)
+      .flatMap(f => report === 'percentages' ? f.percentages : f.shooting)
+      .sort((a, b) => a.gameId - b.gameId || a.playerId - b.playerId);
+    return { ok: true, json: async () => ({ total: rows.length, data: structuredClone(rows.slice(start, start + 100)) }) };
   };
 }
 
@@ -87,7 +93,11 @@ test('legacy cache backfill is bounded, fair, and preserves core timestamps and 
   const fixtures = Array.from({ length: 15 }, (_, i) => fixture(i + 1)), calls = [];
   const entries = new Map(fixtures.map(f => [f.game.id, f.entry]));
   const updates = await collectAdvancedGameStatistics({ entries, fetchImpl: fetchReports(fixtures, calls), checkedAtMs: NOW });
-  assert.equal(updates.length, 12); assert.equal(calls.length, 24);
+  assert.equal(updates.length, 12);
+  assert.deepEqual(updates.map(entry => entry.gameId), fixtures.slice(3).reverse().map(f => f.game.id));
+  for (const report of ['percentages', 'summaryshooting']) {
+    assert.deepEqual(calls.filter(c => c.report === report).map(c => c.start), [0, 100, 200, 300, 400]);
+  }
   for (const entry of updates) {
     assert.equal(entry.checkedAtMs, NOW - DAY); assert.equal(entry.advanced.checkedAtMs, NOW);
     assert.equal(entry.sha256, entries.get(entry.gameId).sha256); entries.set(entry.gameId, entry);
@@ -100,9 +110,43 @@ test('legacy cache backfill is bounded, fair, and preserves core timestamps and 
     fetchImpl: fetchReports(fixtures, calls), checkedAtMs: NOW + 7 * DAY })).length, 1);
 });
 
+test('shares one report pair per Eastern date and isolates bad evidence to its game', async () => {
+  const first = fixture(1, Date.parse('2026-12-17T23:00:00Z'), '2026-12-17');
+  const late = fixture(2, Date.parse('2026-12-18T04:59:00Z'), '2026-12-17');
+  const midnight = fixture(3, Date.parse('2026-12-18T05:00:00Z'), '2026-12-18');
+  const fixtures = [first, late, midnight], calls = [];
+  first.entry.advanced = normalizeAdvancedReports({ ...first, checkedAtMs: NOW - 2 * HOUR });
+  first.percentages[0].teamAbbrev = 'VAN';
+  const updates = await collectAdvancedGameStatistics({ entries: new Map(fixtures.map(f => [f.game.id, f.entry])),
+    fetchImpl: fetchReports(fixtures, calls), checkedAtMs: NOW });
+  assert.deepEqual(calls.map(c => c.date), ['2026-12-18', '2026-12-18', '2026-12-17', '2026-12-17']);
+  assert.deepEqual(updates.map(entry => [entry.gameId, entry.advanced?.checkedAtMs]),
+    [[midnight.game.id, NOW], [late.game.id, NOW], [first.game.id, NOW - 2 * HOUR]]);
+  assert.deepEqual(updates[2].advanced, first.entry.advanced);
+});
+
+test('an exhausted budget skips work and a rate limit stops further pages and dates', async () => {
+  const fixtures = [fixture(1), fixture(2), fixture(3), fixture(4), fixture(5, NOW - 20 * DAY, '2026-11-30')];
+  const entries = new Map(fixtures.map(f => [f.game.id, f.entry]));
+  const calls = [], fetchPage = fetchReports(fixtures, []);
+  const fetchImpl = async uri => {
+    const url = new URL(uri);
+    calls.push(url.searchParams.get('start'));
+    if (url.pathname.endsWith('/percentages')) return { ok: false, status: 429 };
+    return fetchPage(uri);
+  };
+  const input = { entries, fetchImpl, checkedAtMs: NOW };
+  assert.deepEqual(await collectAdvancedGameStatistics({ ...input, budgetMs: 0 }), []);
+  assert.equal(calls.length, 0);
+  const updates = await collectAdvancedGameStatistics(input);
+  assert.deepEqual(calls, ['0', '0']);
+  assert.deepEqual(updates.map(entry => entry.gameId), fixtures.slice(0, 4).reverse().map(f => f.game.id));
+  assert.ok(updates.every(entry => entry.advancedAttemptedAtMs === NOW && !entry.advanced));
+  assert.ok(fixtures.every(f => f.entry.advancedAttemptedAtMs === undefined));
+});
+
 test('recent supplemental evidence rechecks hourly while historical evidence waits seven days', async () => {
-  const f = fixture(), calls = [];
-  f.entry.identity = JSON.stringify([f.game.id, NOW - DAY, '22', '15']);
+  const f = fixture(1, NOW - DAY, '2026-12-19'), calls = [];
   const input = { entries: new Map([[f.game.id, f.entry]]), fetchImpl: fetchReports([f], calls), checkedAtMs: NOW };
   const [first] = await collectAdvancedGameStatistics(input); input.entries.set(f.game.id, first);
   assert.equal((await collectAdvancedGameStatistics({ ...input, checkedAtMs: NOW + HOUR - 1 })).length, 0);
@@ -110,13 +154,14 @@ test('recent supplemental evidence rechecks hourly while historical evidence wai
 });
 
 test('provider outages stop the optional batch without retries or erasing last good evidence', async () => {
-  const f = fixture(), next = fixture(2);
+  const f = fixture(), next = fixture(2, NOW - 20 * DAY, '2026-11-30');
   f.entry.advanced = normalizeAdvancedReports({ ...f, checkedAtMs: NOW - 8 * DAY });
   let requests = 0;
   const result = await collectAdvancedGameStatistics({ entries: new Map([[f.game.id, f.entry], [next.game.id, next.entry]]),
     fetchImpl: async () => { requests++; return { ok: false, status: 429 }; }, checkedAtMs: NOW });
   assert.equal(requests, 2); assert.equal(result.length, 1);
   assert.equal(result[0].advancedAttemptedAtMs, NOW);
+  assert.deepEqual(result[0].advanced, f.entry.advanced);
   const retained = await collectAdvancedGameStatistics({ entries: new Map([[f.game.id, f.entry]]),
     fetchImpl: async () => { throw new Error('offline'); }, checkedAtMs: NOW });
   assert.deepEqual(retained[0].advanced, f.entry.advanced);
@@ -156,9 +201,10 @@ test('scheduled NHL adapter backfills legacy cached games and an advanced outage
   const captured = structuredClone(require('../fixtures/nhlExpandedScoringGames.json').games.find(game => game.gameId === 2025020477));
   const gameId = 2026020477;
   for (const report of ['summary', 'realtime', 'scoringpergame', 'penalties', 'penaltyShots']) {
-    for (const row of captured[report]) row.gameId = gameId;
+    for (const row of captured[report]) Object.assign(row, { gameId, gameDate: '2026-12-10' });
+    captured[report].sort((a, b) => a.playerId - b.playerId);
   }
-  const landing = captured.penaltyShotLandings[0]; landing.id = gameId; landing.season = 20262027;
+  const landing = captured.penaltyShotLandings[0]; landing.id = gameId; landing.season = 20262027; landing.gameDate = '2026-12-10';
   const games = [{ id: gameId, season: 20262027, gameType: 2, easternStartTime: '2026-12-10T19:00:00',
     homeTeamId: 13, visitingTeamId: 16, gameStateId: 7 }];
   const entries = new Map(), calls = []; let optional = false, outage = false;

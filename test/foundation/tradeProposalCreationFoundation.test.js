@@ -23,6 +23,96 @@ test("trade fog-of-war HTTP privacy", async (t) => {
   });
 });
 
+test("team activity filters preserve two- and three-team trade privacy through execution", { timeout: 30000 }, async (t) => {
+  const { createLeagueActivityService } = require("../../src/application/services/activity/createLeagueActivityService");
+  const { createSqliteLeagueActivityRepository } = require("../../src/infrastructure/persistence/sqlite/SqliteLeagueActivityRepository");
+  for (const three of [false, true]) {
+    await t.test(three ? "three participants" : "two participants", async (t) => {
+      const runtime = createRuntime(t);
+      const db = runtime.database;
+      const activity = createLeagueActivityService({
+        leagueAuthorization: runtime.leagueAuthorization,
+        repository: createSqliteLeagueActivityRepository({ database: db }),
+      });
+      // The seeded observer has only a member role and no team assignment.
+      const observer = authenticated(IDS.platformAdministrator);
+      const teamC = uuid(71), managerC = uuid(72), unrelated = uuid(73);
+      const teamIds = [IDS.teamA, IDS.teamB];
+      function clone(table, id, changes) {
+        const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+        runtime.repositories[table].insert({ ...row, ...changes });
+      }
+      clone("teams", IDS.teamB, { id: unrelated, name: "Delta", name_normalized: "delta" });
+      let input = ordinaryCreationInput();
+      if (three) {
+        teamIds.push(teamC);
+        clone("teams", IDS.teamB, { id: teamC, name: "Charlie", name_normalized: "charlie" });
+        clone("users", IDS.manager, {
+          id: managerC, email_normalized: "charlie@example.test", email_display: "charlie@example.test",
+          display_name: "Charlie", display_name_normalized: "charlie",
+        });
+        clone("league_memberships", IDS.membership, { id: uuid(74), user_id: managerC });
+        clone("team_manager_assignments", IDS.assignment, {
+          id: uuid(75), team_id: teamC, user_id: managerC, membership_id: uuid(74),
+        });
+        db.prepare("UPDATE draft_picks SET current_owner_team_id = ? WHERE id = ?").run(teamC, IDS.draftPick);
+        input = {
+          proposingTeamId: IDS.teamA,
+          participants: [
+            { teamId: IDS.teamA, assets: [{ type: "contract", contractId: IDS.contract, destinationTeamId: IDS.teamB }] },
+            { teamId: IDS.teamB, assets: input.receivingAssets.map(asset => ({ ...asset, destinationTeamId: teamC })) },
+            { teamId: teamC, assets: [{ type: "draft_pick", draftPickId: IDS.draftPick, destinationTeamId: IDS.teamA }] },
+          ],
+        };
+      }
+      const tradeId = create(runtime, "activity-filter-create", input).proposal.id;
+      const expected = ["trade_proposal_created"];
+      const totalChanges = db.prepare("SELECT total_changes()").pluck();
+      function checkFeed(completed) {
+        const before = db.serialize(), changes = totalChanges.get();
+        const list = query => activity.list({ leagueId: IDS.league, authenticated: observer, query });
+        const all = list({ category: "trade" }).activity;
+        assert.deepEqual(all.map(item => item.type).sort(), [...expected].sort());
+        assert(all.every(item => item.related.id === tradeId));
+        if (completed) {
+          const execution = all.find(item => item.type === "trade_completed");
+          assert(execution.metadata.assets.length > 0);
+        } else {
+          for (const item of all) {
+            assert.equal(item.metadata.detailsVisible, false);
+            assert.deepEqual(item.metadata.teams.map(team => team.id).sort(), [...teamIds].sort());
+            assert.equal(item.metadata.assets, undefined);
+            assert.equal(item.actor.userId, null);
+            assert.equal(item.teamId, null);
+            assert.equal(item.playerId, null);
+            assert.equal(item.reason, null);
+            assert(!JSON.stringify(item).includes(IDS.contract));
+          }
+        }
+        for (const teamId of teamIds) {
+          const first = list({ category: "trade", teamId, limit: 1 });
+          const rest = first.page.nextCursor
+            ? list({ category: "trade", teamId, cursor: first.page.nextCursor }).activity
+            : [];
+          assert.deepEqual([...first.activity, ...rest], all);
+        }
+        assert.deepEqual(list({ teamId: unrelated }).activity, []);
+        assert.equal(totalChanges.get(), changes);
+        assert(before.equals(db.serialize()), "filtered reads preserve all SQLite bytes");
+      }
+      checkFeed(false);
+      await accept(runtime, tradeId, "activity-filter-accept-b");
+      if (three) {
+        expected.push("trade_participant_accepted");
+        checkFeed(false);
+        await accept(runtime, tradeId, "activity-filter-accept-c", managerC);
+      }
+      expected.push("trade_completed");
+      checkFeed(true);
+    });
+  }
+});
+
 test("three-team trade HTTP flow", async (t) => {
   await require("../helpers/threeTeamTradeFlow").runThreeTeamTradeFlow(t, {
     createRuntime, IDS, NOW_MS, authenticated, sourceState,

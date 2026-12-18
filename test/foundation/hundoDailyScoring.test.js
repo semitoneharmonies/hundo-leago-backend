@@ -202,6 +202,36 @@ test("background scoring retains verified details through a feed failure and fin
   assert.equal(daily.room({ roomId, actor: host }).room.members[0].statsStatus, "collected");
 });
 
+test("ongoing NHL request rejection logs once per half hour and still retries locked rooms", async t => {
+  const file = fileFixture(t), { filename } = file;
+  const { store, clock, advance, view } = setup(t, filename);
+  file.keep(store);
+  const errors = [];
+  let rejected = true, attempts = 0;
+  const recovery = [];
+  const daily = file.keep(createDailyService({ filename, clock, logger: {
+    error: (...args) => errors.push(args), info: (...args) => recovery.push(args) }, feed: {
+    async getScores() {
+      if (++attempts === 2) throw Error("transient");
+      if (rejected) throw Object.assign(Error("private provider details"), { nhlRequestRejected: true });
+      return report();
+    },
+  } }));
+  for (let i = 0; i < 30; i++) { await daily.runMaintenance(); advance(); }
+  const expected = ["daily.operation_failed", { operation: "scoring", code: "DAILY_NHL_REQUEST_REJECTED" }];
+  const transient = ["daily.operation_failed", { operation: "scoring", code: "DAILY_RETRY" }];
+  assert.deepEqual(errors, [expected, transient]);
+  assert.deepEqual(recovery, []);
+  assert.equal(view().phase, "locked");
+  await daily.runMaintenance();
+  assert.deepEqual(errors, [expected, transient, expected]);
+  rejected = false;
+  advance();
+  await daily.runMaintenance();
+  assert.equal(view().phase, "finished");
+  assert.deepEqual(recovery, [["daily.scoring_feed_recovered", { operation: "scoring" }]]);
+});
+
 test("background hydration retries legacy metadata without changing the existing winner", async t => {
   const file = fileFixture(t), { filename } = file;
   const { store, update, view, clock, advance } = setup(t, filename);

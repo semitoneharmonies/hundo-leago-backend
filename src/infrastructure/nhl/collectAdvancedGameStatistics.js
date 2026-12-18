@@ -1,4 +1,5 @@
 const { performance } = require('node:perf_hooks');
+const { nhlReportDate, readNhlGameReports } = require('./readNhlGameReports');
 const { advancedGameEntry, validAdvancedEntry, validAdvancedValues } = require('../../domain/statistics/playerAdvancedStatisticsPolicy');
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -64,29 +65,48 @@ async function collectAdvancedGameStatistics({ entries, fetchImpl, checkedAtMs, 
     return last <= checkedAtMs && checkedAtMs - last >= interval;
   }).sort((a, b) => (a.advancedAttemptedAtMs || 0) - (b.advancedAttemptedAtMs || 0) ||
     JSON.parse(b.identity)[1] - JSON.parse(a.identity)[1]).slice(0, maxGames);
-  const updates = [];
+  // Select due games first. Other games on the same report date must not
+  // consume a correction slot or receive a new attempt timestamp.
+  const byDate = new Map();
   for (const entry of due) {
+    const [id, startsAtMs] = JSON.parse(entry.identity);
+    const date = nhlReportDate(startsAtMs);
+    if (!byDate.has(date)) byDate.set(date, []);
+    byDate.get(date).push({ game: { id, startsAtMs }, entry });
+  }
+  const updates = [];
+  for (const group of byDate.values()) {
     if (performance.now() >= deadline) break;
-    const updated = { ...entry, advancedAttemptedAtMs: checkedAtMs };
-    updates.push(updated);
-    const gameId = JSON.parse(entry.identity)[0];
-    const read = async report => {
-      const query = new URLSearchParams({ isAggregate: 'false', isGame: 'true', start: '0', limit: '100',
-        cayenneExp: `gameId=${gameId}`, sort: JSON.stringify([{ property: 'playerId', direction: 'ASC' }]) });
-      const response = await fetchImpl(`https://api.nhle.com/stats/rest/en/skater/${report}?${query}`, {
+    const games = group.map(item => item.game);
+    const attempted = group.map(({ entry }) => ({ ...entry, advancedAttemptedAtMs: checkedAtMs }));
+    updates.push(...attempted);
+    let stopped = false;
+    const json = async url => {
+      const remaining = deadline - performance.now();
+      if (stopped || remaining <= 0) throw new Error('Optional NHL report batch stopped.');
+      const response = await fetchImpl(url, {
         headers: { 'User-Agent': 'hundo-leago/1.0', Accept: 'application/json' }, redirect: 'error',
-        signal: AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(timeoutMs, deadline - performance.now())))),
+        signal: AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(timeoutMs, remaining)))),
       });
-      if (!response.ok) throw new Error('Optional NHL report is temporarily unavailable.');
-      const body = await response.json();
-      if (!Number.isSafeInteger(body?.total) || body.total < 0 || body.total > 100 ||
-          !Array.isArray(body.data) || body.data.length !== body.total) throw new Error('Optional NHL report is incomplete.');
-      return body.data;
+      if (!response.ok) {
+        stopped = true;
+        throw new Error('Optional NHL report is temporarily unavailable.');
+      }
+      return response.json();
     };
-    const reports = await Promise.allSettled([read('percentages'), read('summaryshooting')]);
+    const read = async resource => {
+      try { return await readNhlGameReports({ resource, games, json }); }
+      catch (error) { stopped = true; throw error; }
+    };
+    const reports = await Promise.allSettled([read('skater/percentages'), read('skater/summaryshooting')]);
     if (reports.some(report => report.status === 'rejected')) break; // Stop on rate limit, timeout, outage or malformed response.
-    try { updated.advanced = normalizeAdvancedReports({ entry, percentages: reports[0].value, shooting: reports[1].value, checkedAtMs }); }
-    catch { /* Keep previous good evidence; the next due capture may repair this game. */ }
+    for (const [index, { game, entry }] of group.entries()) {
+      const belongs = row => String(row.gameId) === game.id;
+      try {
+        attempted[index].advanced = normalizeAdvancedReports({ entry, checkedAtMs,
+          percentages: reports[0].value.filter(belongs), shooting: reports[1].value.filter(belongs) });
+      } catch { /* Keep previous good evidence; the next due capture may repair this game. */ }
+    }
   }
   return updates;
 }
