@@ -47,7 +47,12 @@ function fixture({ rejectReport = () => false, changeReport = (_resource, data) 
         const match = expression.match(/^id=([1-9]\d{0,12})$/);
         if (!match) return { ok: false, status: 400 };
         rows = rows.filter(row => String(row.id) === match[1]);
-      } else if (!expression.startsWith("seasonId=")) {
+      } else if (expression.includes("seasonId")) {
+        if (expression !== "gameTypeId=2 and seasonId<=20252026 and seasonId>=20252026" ||
+            url.searchParams.get("limit") !== "100") return { ok: false, status: 400 };
+        const start = Number(url.searchParams.get("start"));
+        data = { data: rows.slice(start, start + 100), total: rows.length };
+      } else {
         // Reproduce the NHL rejection of gameId filters and out-of-order dates.
         if (expression !== 'gameDate<="2025-12-10 23:59:59" and gameDate>="2025-12-10" and gameTypeId=2') {
           return { ok: false, status: 400 };
@@ -56,7 +61,7 @@ function fixture({ rejectReport = () => false, changeReport = (_resource, data) 
           .sort((a, b) => a.gameId - b.gameId || a.playerId - b.playerId);
       }
       if (rejectReport(last)) return { ok: false, status: 400 };
-      data = changeReport(last, { data: rows, total: rows.length }, url);
+      data = changeReport(last, data ?? { data: rows, total: rows.length }, url);
     }
     return { ok: true, json: async () => structuredClone(data) };
   } });
@@ -510,6 +515,41 @@ test("a vanished game waits for an official move off the slate; an explicitly po
   assert.deepEqual(await feed.getScores(slate), moved);
 });
 
+test("Daily pool ranks fresh player details by FP/G on the first read and refresh without NHL requests", async () => {
+  const { feed, day, calls } = fixture({ rejectReport: () => true });
+  const skater = (id, name, gamesPlayed, fantasyPointsHundredths) => ({
+    id, name, seasonStatistics: { gamesPlayed, fantasyPointsHundredths },
+  });
+  const pool = [
+    skater("11", "Aaron", 10, 1500), skater("12", "Zane", 2, 800),
+    skater("13", "Abel", 0, 0), skater("14", "Ryan", 4, -10),
+    skater("15", "Ben", 1, 0), { id: "16", name: "Adam", seasonStatistics: null },
+    skater("17", "Chris", 4, 600),
+  ];
+  const before = structuredClone(pool);
+  const rank = () => feed.orderPlayerPool(day.date, pool);
+  assert.deepEqual((await rank()).map(p => p.id), ["12", "11", "17", "15", "14", "13", "16"]);
+  assert.deepEqual(pool, before);
+  pool[0].seasonStatistics.fantasyPointsHundredths = 4001;
+  assert.equal((await rank())[0].id, "11", "Use the exact rate even when both round to 4.00");
+  assert.deepEqual(calls, [], "Ranking a room with season statistics must not require a schedule or season download");
+});
+
+test("Daily pool preserves the supplied order during an NHL rejection and uses local data as soon as available", async () => {
+  const { feed, day, calls, setNow, nowMs } = fixture({ rejectReport: () => true });
+  const pool = [{ id: "22", name: "Zane" }, { id: "21", name: "Aaron" }];
+  const rank = () => feed.orderPlayerPool(day.date, pool);
+  assert.deepEqual(await rank(), pool);
+  await new Promise(resolve => setImmediate(resolve));
+  const count = calls.length;
+  assert.ok(calls.some(path => path.endsWith("/skater/summary")));
+  setNow(nowMs() + 60_000);
+  assert.deepEqual(await rank(), pool);
+  pool[1].seasonStatistics = { gamesPlayed: 1, fantasyPointsHundredths: -10 };
+  assert.deepEqual(await rank(), [pool[1], pool[0]]);
+  assert.equal(calls.length, count, "Rejected NHL queries back off without blocking local ranking");
+});
+
 test("Daily pool sorting follows season F/D points per game with stable ties, unplayed skaters last and no exposed scores", async () => {
   const { feed, reports, day, calls, advance } = fixture();
   const base = [21, 22, 23, 24].map((playerId, i) => ({ playerId, gamesPlayed: [1, 3, 2, 2][i], goals: 0, assists: 0 }));
@@ -540,4 +580,14 @@ test("Daily pool sorting follows season F/D points per game with stable ties, un
   reports.penalties.push({ ...base[3], penalties: 0, penaltiesDrawn: 0 });
   reports.realtime[1].hits = 9;
   assert.equal((await rank())[0].id, "22", "Existing rooms see refreshed season averages");
+
+  // The highest FP/G can be on the second page of the NHL fallback.
+  for (const key of ["summary", "realtime", "scoringpergame", "penalties"]) {
+    const rows = reports[key];
+    rows.push(...Array.from({ length: 97 }, (_, i) => ({ ...rows[0], playerId: 100 + i })));
+  }
+  reports.realtime.at(-1).hits = 20;
+  pool.push({ id: "196", name: "Zoe", position: "F" });
+  advance();
+  assert.equal((await rank())[0].id, "196");
 });

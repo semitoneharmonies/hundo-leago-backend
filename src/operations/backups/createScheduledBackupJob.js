@@ -7,6 +7,11 @@ const { occurrenceReceiptKey, loadOccurrenceReceipt, publishOccurrenceReceipt, c
 
 const INTERVAL_MS = 60_000;
 const MINIMUM_FREE_MARGIN = 64n * 1024n * 1024n;
+// Advisory only. Allow 100 MiB for a production release and warn while
+// there is still room for another 16 MiB of main + WAL growth.
+const RELEASE_BUDGET = 100n * 1024n * 1024n;
+const GROWTH_WARNING = 16n * 1024n * 1024n;
+const RESERVE_LEVELS = ["normal", "low", "release_approaching", "release_insufficient", "insufficient"];
 
 function backupDiskReserveBytes({ databasePath, fsModule = fs }) {
   const size = fsModule.statSync(databasePath, { bigint: true }).size;
@@ -28,11 +33,12 @@ function assertBackupDiskSpace({ databasePath, persistentRoot, fsModule = fs }) 
 
 // Report transitions between backups, without acquiring a lease or writing
 // job state. This advisory buffer never replaces the actual admission check.
-function createReserveObserver({ databasePath, persistentRoot, fsModule, logger }) {
+function createReserveObserver({ databasePath, persistentRoot, production, fsModule, logger }) {
   let previous = "normal";
+  let pendingRecovery = null;
   let nextSample = 0;
   return function observe(now) {
-    if (now < nextSample || typeof logger.warn !== "function") return;
+    if (now < nextSample) return;
     nextSample = now + 60 * 60_000;
     let state, fields;
     try {
@@ -41,16 +47,49 @@ function createReserveObserver({ databasePath, persistentRoot, fsModule, logger 
       const available = bavail * bsize;
       state = available < required ? "insufficient" : available * 2n < required * 3n ? "low" : "normal";
       fields = { availableBytes: String(available), requiredBytes: String(required) };
+      if (production) {
+        const headroom = available - required;
+        const releaseHeadroom = headroom - RELEASE_BUDGET;
+        // Each byte of growth consumes one byte and raises the reserve by four.
+        fields.headroomBytes = String(headroom);
+        fields.safeMainWalGrowthBytes = String(headroom > 0n ? headroom / 5n : 0n);
+        fields.releaseRequiredBytes = String(required + RELEASE_BUDGET);
+        fields.releaseHeadroomBytes = String(releaseHeadroom);
+        fields.safeReleaseMainWalGrowthBytes = String(releaseHeadroom > 0n ? releaseHeadroom / 5n : 0n);
+        if (headroom >= 0n) {
+          if (releaseHeadroom < 0n) state = "release_insufficient";
+          else if (releaseHeadroom < 5n * GROWTH_WARNING) state = "release_approaching";
+        }
+      }
     } catch {
       state = "unavailable";
       fields = {};
     }
+    // Escalate immediately. A transient improvement during a checkpoint or
+    // release must not re-arm the same warning on the very next sample.
+    const recovering = state === "normal" || RESERVE_LEVELS.indexOf(state) < RESERVE_LEVELS.indexOf(previous);
+    if (production && state !== previous && state !== "unavailable" && recovering) {
+      if (pendingRecovery !== state) { pendingRecovery = state; return; }
+    } else {
+      pendingRecovery = null;
+    }
     if (state === previous) return;
+    const event = "scheduled_backup.reserve_" + state;
     try {
-      const level = state === "normal" ? "info" : "warn";
-      logger[level]("scheduled_backup.reserve_" + state, fields);
-      previous = state;
-    } catch { /* Diagnostics must never prevent a backup or affect its result. */ }
+      if (state === "normal") {
+        // Respect an intentional info filter. Recovery is never an error.
+        logger.info(event, fields);
+        previous = state;
+        return;
+      }
+      if (typeof logger.warn === "function" && logger.warn(event, fields) !== false) {
+        previous = state;
+        return;
+      }
+    } catch { /* Fall back without disclosing paths or exception text. */ }
+    try {
+      if (state !== "normal" && logger.error(event, fields) !== false) previous = state;
+    } catch { /* Retry on the next sample. Diagnostics must never affect the backup. */ }
   };
 }
 
@@ -83,7 +122,8 @@ function createScheduledBackupJob({ databasePath, config, repository, objectStor
   let inFlight = null;
   let started = null;
   let closed = false;
-  const observeReserve = createReserveObserver({ databasePath, persistentRoot: config.persistentRoot, fsModule, logger });
+  const observeReserve = createReserveObserver({ databasePath, persistentRoot: config.persistentRoot,
+    production: config.appEnv === "production", fsModule, logger });
 
   async function execute() {
     let claim = null;

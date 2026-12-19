@@ -338,12 +338,8 @@ function createSqliteMatchupScoringRepository({ database } = {}) {
             refreshId: playerGameSet.refresh_id,
             setId: playerGameSet.id,
           };
-          playerGameCoverage = freezeRows(
-            compact?.coverage ?? playerGameCoverageStatement.all(playerGameScope)
-          );
-          playerGameObservations = freezeRows(
-            compact?.observations ?? playerGameObservationsStatement.all(playerGameScope)
-          );
+          playerGameCoverage = compact?.coverage ?? freezeRows(playerGameCoverageStatement.all(playerGameScope));
+          playerGameObservations = compact?.observations ?? freezeRows(playerGameObservationsStatement.all(playerGameScope));
         }
       }
       const baselinePlayerGameSetRows =
@@ -387,12 +383,8 @@ function createSqliteMatchupScoringRepository({ database } = {}) {
               created_at_ms: row.created_at_ms,
               version: row.version,
             }),
-            coverage: freezeRows(
-              baselineCompact?.coverage ?? playerGameCoverageStatement.all(playerGameScope)
-            ),
-            observations: freezeRows(
-              baselineCompact?.observations ?? playerGameObservationsStatement.all(playerGameScope)
-            ),
+            coverage: baselineCompact?.coverage ?? freezeRows(playerGameCoverageStatement.all(playerGameScope)),
+            observations: baselineCompact?.observations ?? freezeRows(playerGameObservationsStatement.all(playerGameScope)),
           });
         }
       );
@@ -416,7 +408,7 @@ function createSqliteMatchupScoringRepository({ database } = {}) {
         locks: freezeRows(locksStatement.all(teams)),
         lockedPlayers: freezeRows(playersStatement.all(teams)),
         refresh: refresh ? Object.freeze({ ...refresh }) : null,
-        totals: refresh ? freezeRows(compact?.totals ?? totalsStatement.all({ refreshId: refresh.id })) : Object.freeze([]),
+        totals: refresh ? (compact?.totals ?? freezeRows(totalsStatement.all({ refreshId: refresh.id }))) : Object.freeze([]),
         playerGameSet,
         playerGameCoverage,
         playerGameObservations,

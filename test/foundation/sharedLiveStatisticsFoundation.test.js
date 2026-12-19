@@ -170,6 +170,25 @@ test("real refresh completion shares unchanged games and keeps both earlier scor
   assert.equal(db.pragma("foreign_key_check").length, 0);
 });
 
+test("correction reads keep the hottest of two compact captures without pinning evicted history", async t => {
+  const { db, repo, start } = fixture(t, { compact: true });
+  for (const n of [100, 101, 102]) {
+    const c = start(command(n, n - 97));
+    repo.completeLiveRefresh(c, await repo.prepareLiveRefresh(c));
+  }
+  const current = readCompactStatistics(db, uuid(102));
+  const previous = readCompactStatistics(db, uuid(101));
+  assert.strictEqual(readCompactStatistics(db, uuid(102)), current);
+  assert.equal(readCompactStatistics(db, uuid(999)), null);
+  assert.equal(readCompactStatistics(db, uuid(100)).expandedScoring.playerGames[0].scoringStats.hits, 3);
+  assert.strictEqual(readCompactStatistics(db, uuid(102)), current);
+  const reread = readCompactStatistics(db, uuid(101));
+  assert.notStrictEqual(reread, previous);
+  assert.deepEqual(reread, previous);
+  db.exec("CREATE TABLE test_schema_change (n INTEGER)");
+  assert.notStrictEqual(readCompactStatistics(db, uuid(102)), current);
+});
+
 test("compact refreshes reconstruct sealed evidence after obsolete total projections are removed", async t => {
   const { db, repo, start } = fixture(t, { compact: true });
   let first;

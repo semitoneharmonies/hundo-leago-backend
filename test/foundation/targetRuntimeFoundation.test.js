@@ -1595,6 +1595,8 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
       getSlate: async () => slate, getScores: async () => ({ final, pointsByPlayerId: { "88": 325, "99": 0 } }),
       orderPlayerPool: async (date, players) => {
         assert.equal(date, slate.date);
+        assert.ok(players.every(player => Object.hasOwn(player, "seasonStatistics")),
+          "The ranker needs the verified season detail before ordering a new or saved room");
         return [...players].reverse();
       },
     },

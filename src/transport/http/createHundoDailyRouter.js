@@ -44,12 +44,12 @@ function createHundoDailyRouter({ requestSecurity, service, getActor, nowMs, pla
             actor: getActor(session), roomId: request.params.roomId,
             input: request.body, query: request.query, requestId: request.get("idempotency-key"),
           });
-          // Present new and previously saved rooms with the same current season
-          // ordering. Totals are private to the ranking feed, never stored in a room.
+          // Rank the response using the same current-season stats as the player cards.
+          // Neither the details nor the display order belong in the saved slate.
+          if (data.room && playerDetails && action !== "historyRoom") data.room = playerDetails.project(data.room);
           if (data.room?.availablePlayers?.length > 1 && service.orderPlayerPool) {
             data.room.availablePlayers = await service.orderPlayerPool(data.room.date, data.room.availablePlayers);
           }
-          if (data.room && playerDetails && action !== "historyRoom") data.room = playerDetails.project(data.room);
           response.set("Cache-Control", "private, no-store").json({
             data, meta: { requestId: requestSecurity.getRequestId(request), serverNowMs: nowMs() },
           });

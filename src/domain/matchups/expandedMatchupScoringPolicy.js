@@ -1,5 +1,19 @@
 const { EXPANDED_SCORING_VERSION, emptyScoringStats, addScoringStats, calculateExpandedScore } = require("../statistics/expandedScoringPolicy");
 
+// Compact captures share frozen rows between teams. Mutable inputs are always
+// reindexed. The index holds row references only and expires with the capture.
+const categoryIndexes = new WeakMap();
+function categoriesByGame(expandedPlayerGames) {
+  const cached = categoryIndexes.get(expandedPlayerGames);
+  if (cached) return cached;
+  const categories = new Map(expandedPlayerGames.map((row) => [`${row.playerId}\u0000${row.nhlGameId}`, row]));
+  if (categories.size !== expandedPlayerGames.length) throw new TypeError("Expanded game evidence repeats a player-game.");
+  if (Object.isFrozen(expandedPlayerGames) && expandedPlayerGames.every(Object.isFrozen)) {
+    categoryIndexes.set(expandedPlayerGames, categories);
+  }
+  return categories;
+}
+
 function calculateExpandedTeamScore({ lock, lockedPlayers, currentPlayerGames, expandedPlayerGames, excludedPlayerGames, weekStartsAtMs, weekEndsAtMs, scoringRule = null }) {
   if (!lock || ![0, 1].includes(lock.legal) || !Number.isSafeInteger(weekStartsAtMs) || !Number.isSafeInteger(weekEndsAtMs) || weekEndsAtMs <= weekStartsAtMs) throw new TypeError("A valid matchup scoring window and team lock are required.");
   if (lock.legal === 0) return Object.freeze({ teamId: lock.team_id, legal: false, scoreHundredths: 0, scoringRuleVersion: scoringRule?.version || EXPANDED_SCORING_VERSION, ...(scoringRule ? {scoringWeights: scoringRule.weights} : {}), players: Object.freeze([]) });
@@ -12,8 +26,7 @@ function calculateExpandedTeamScore({ lock, lockedPlayers, currentPlayerGames, e
     if (totals.has(player.player_id)) throw new TypeError("A locked roster repeats a player.");
     totals.set(player.player_id, { stats: emptyScoringStats(), gamesPlayed: 0 });
   }
-  const categories = new Map(expandedPlayerGames.map((row) => [`${row.playerId}\u0000${row.nhlGameId}`, row]));
-  if (categories.size !== expandedPlayerGames.length) throw new TypeError("Expanded game evidence repeats a player-game.");
+  const categories = categoriesByGame(expandedPlayerGames);
   for (const [key, game] of currentPlayerGames) {
     const total = totals.get(game.playerId);
     if (!total || exclusions.has(key) || game.observedGameState !== "final" || game.nhlGameScheduledStartsAtMs < startsAtMs || game.nhlGameScheduledStartsAtMs >= weekEndsAtMs) continue;

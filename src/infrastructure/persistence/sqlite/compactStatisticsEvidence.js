@@ -217,7 +217,8 @@ const readCaches = new WeakMap();
 function saveCachedEvidence(database, refreshId, result) {
   let cache = readCaches.get(database);
   if (!cache) { cache = { values: new Map() }; readCaches.set(database, cache); }
-  if (cache.values.size >= 2 && !cache.values.has(refreshId)) cache.values.delete(cache.values.keys().next().value);
+  cache.values.delete(refreshId);
+  if (cache.values.size >= 2) cache.values.delete(cache.values.keys().next().value);
   cache.values.set(refreshId, { stamp: cacheStamp(database, refreshId), result });
 }
 function cacheStamp(database, refreshId) {
@@ -242,10 +243,20 @@ function readCompactStatistics(database, refreshId) {
   if (!cache) {
     cache = { values: new Map() }; readCaches.set(database, cache);
   }
-  if (cache.values.get(refreshId)?.stamp === stamp) return cache.values.get(refreshId).result;
+  const hit = cache.values.get(refreshId);
+  if (hit?.stamp === stamp) {
+    // Corrections alternate the current capture with a series of historical ones.
+    cache.values.delete(refreshId);
+    cache.values.set(refreshId, hit);
+    return hit.result;
+  }
+  cache.values.delete(refreshId);
   const result = deepFreeze(reconstructCompactStatistics(database, refreshId));
-  if (cache.values.size >= 2) cache.values.delete(cache.values.keys().next().value);
-  cache.values.set(refreshId, { stamp, result });
+  // A concurrent commit during reconstruction must never certify a mixed read.
+  if (result && stamp === cacheStamp(database, refreshId)) {
+    if (cache.values.size >= 2) cache.values.delete(cache.values.keys().next().value);
+    cache.values.set(refreshId, { stamp, result });
+  }
   return result;
 }
 

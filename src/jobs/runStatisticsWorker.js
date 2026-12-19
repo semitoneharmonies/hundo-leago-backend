@@ -9,6 +9,42 @@ const { createSqliteStatisticsRetentionRepository } = require("../infrastructure
 const { createMatchupScoringService } = require("../application/services/matchups/createMatchupScoringService");
 const { createProviderResultCorrectionService } = require("../application/services/matchups/createProviderResultCorrectionService");
 
+const { setTimeout: sleep, setImmediate: yieldNow } = require("node:timers/promises");
+
+// Give the web process a turn between results on a single core. Account for
+// cheap checks together, and bound the pause after a particularly slow read.
+// No sleep inside a database transaction, and no limit on the results checked.
+function createCorrectionPacer({ now = () => performance.now(), pause = sleep, immediate = yieldNow } = {}) {
+  let started, workMs = 0;
+  return async function beforeCandidate() {
+    if (started !== undefined) workMs += Math.max(0, now() - started);
+    if (workMs >= 20) {
+      await pause(Math.min(1000, Math.ceil(workMs / 2)));
+      workMs = 0;
+    } else {
+      await immediate();
+    }
+    started = now();
+  };
+}
+
+// One queue per runtime/database. Coalesce only requests that have not started:
+// a refresh arriving during a sweep always gets a new read of the latest data.
+function createPostRefreshQueue() {
+  let tail = Promise.resolve();
+  const pending = new Map();
+  return function schedule(operation, run) {
+    if (pending.has(operation)) return pending.get(operation);
+    const result = tail.then(() => {
+      pending.delete(operation);
+      return run();
+    });
+    pending.set(operation, result);
+    tail = result.then(() => undefined, () => undefined);
+    return result;
+  };
+}
+
 async function execute(task) {
   const database = new Database(task.databasePath, { fileMustExist: true });
   try {
@@ -29,6 +65,7 @@ async function execute(task) {
         repository: createSqliteMatchupScoringRepository({ database }),
       }),
       createId: randomUUID,
+      yieldBeforeCandidate: createCorrectionPacer(),
       clock: { nowMs: () => task.nowMs + Date.now() - start },
     });
     return await service.reconcile();
@@ -53,4 +90,4 @@ function runStatisticsWorker(task) {
 if (!isMainThread && require.main === module) {
   execute(workerData).then(report => parentPort.postMessage(report));
 }
-module.exports = { runStatisticsWorker };
+module.exports = { runStatisticsWorker, createCorrectionPacer, createPostRefreshQueue };

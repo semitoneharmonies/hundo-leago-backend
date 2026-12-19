@@ -137,6 +137,33 @@ for (const custom of [false, true]) test(`${custom ? "custom scoring " : ""}${us
       totalsRows: [{ playerId: "8", scoringStats: { ...correctedStats, evenStrengthGoals: 1, primaryAssists: 2 } }],
       playerGameRows: [{ playerId: "8", nhlGameId: "2026020001", gamesPlayed: 1, scoringStats: correctedStats }] } };
   statistics.completeLiveRefresh(completion, useSharedWriter ? await statistics.prepareLiveRefresh(completion) : undefined);
+  if (useSharedWriter === "compact" && !custom) {
+    const reader = createSqliteMatchupScoringRepository({ database });
+    const current = { ...scope, nowMs: completedAtMs + 1 };
+    const good = reader.readContext(current);
+    let context = good;
+    const warm = createMatchupScoringService({ expandedScoringEnabled: true,
+      repository: { readContext: () => context } });
+    const read = () => warm.readForCorrection(current);
+    assert.strictEqual(reader.readContext(current).playerGameCoverage, good.playerGameCoverage);
+    assert.ok(Object.isFrozen(good.playerGameObservations[0]));
+    assert.deepEqual(read(), service.readForCorrection(current));
+    assert.equal(warm.readForCorrection({ ...current, nowMs: completedAtMs + LIVE_FRESHNESS_WINDOW_MS + 1 }).source.freshnessStatus, "stale");
+    const expected = { code: MATCHUP_SCORING_SERVICE_CODES.playerGameStatisticsMissing };
+    context = { ...good, playerGameSet: { ...good.playerGameSet, observation_count: 7 } };
+    assert.throws(read, expected);
+    context = { ...good, playerGameSet: { ...good.playerGameSet, evidence_sha256: "d".repeat(64) } };
+    assert.throws(read, expected);
+    const copy = { ...good.playerGameObservations[0] };
+    context = { ...good, playerGameObservations: Object.freeze([copy]) };
+    assert.equal(read().home.scoreHundredths, -60);
+    copy.goals = 9;
+    assert.throws(read, expected);
+    context = { ...good, playerGameCoverage: Object.freeze([]) };
+    assert.throws(read, expected);
+    context = good;
+    assert.equal(read().home.scoreHundredths, -60);
+  }
   const errors = [];
   const corrections = createProviderResultCorrectionService({ repository: createSqliteProviderResultCorrectionRepository({ database }),
     scoringService: service, clock: { nowMs: () => completedAtMs + 1 }, createId: () => uuid(nextId++), logger: { warn: (...args) => errors.push(args) } });
@@ -196,7 +223,8 @@ for (const durationDays of [7, 9, 14]) {
       const preexistingTables = database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('application_metadata','schema_migrations') ORDER BY name").all().map(row => row.name);
       const beforeMigration = readProtectedTables(database, preexistingTables);
       migrateDatabase({ database, migrationsDirectory: MIGRATIONS_DIRECTORY, applicationBuildId: "active-scoring-migration-test", now: () => NOW_MS });
-      assert.equal(database.pragma("user_version", { simple: true }), 89);
+      const latestMigration = discoverMigrations({ migrationsDirectory: MIGRATIONS_DIRECTORY }).at(-1);
+      assert.equal(database.pragma("user_version", { simple: true }), latestMigration.id);
       assert.deepEqual(readProtectedTables(database, preexistingTables), beforeMigration);
       assert.deepEqual(service.readLive(scope), initialScore);
 

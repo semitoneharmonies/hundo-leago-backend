@@ -10,14 +10,14 @@ function breakdownIdentity(score) {
   })));
 }
 
-function createProviderResultCorrectionService({ repository, scoringService, clock, createId, logger = console } = {}) {
-  if (!repository?.listCandidates || !repository?.commit || !scoringService?.readForCorrection || !scoringService?.readAtRefresh || !clock?.nowMs || typeof createId !== "function") {
+function createProviderResultCorrectionService({ repository, scoringService, clock, createId, logger = console, yieldBeforeCandidate = yieldToEventLoop } = {}) {
+  if (!repository?.listCandidates || !repository?.commit || !scoringService?.readForCorrection || !scoringService?.readAtRefresh || !clock?.nowMs || typeof createId !== "function" || typeof yieldBeforeCandidate !== "function") {
     throw new TypeError("Provider corrections require scoped storage, sealed scoring, a clock and IDs.");
   }
   async function reconcile() {
     const report = { checked: 0, corrected: 0, unchanged: 0, awaitingData: 0, requiresPlayoffReview: 0 };
     for (const candidate of repository.listCandidates()) {
-      await yieldToEventLoop();
+      await yieldBeforeCandidate();
       report.checked += 1;
       try {
         const scope = { leagueId: candidate.league_id, seasonId: candidate.season_id,

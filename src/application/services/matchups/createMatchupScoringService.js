@@ -127,6 +127,58 @@ function createMatchupScoringService({ repository, expandedScoringEnabled = fals
     throw new TypeError("createMatchupScoringService requires a scoring repository");
   }
 
+  // Never memoize a score, roster, eligibility or freshness decision. A different
+  // immutable capture (including a re-read after SQLite invalidation) starts cold.
+  const indexes = new WeakMap();
+  function playerGames(context) {
+    const coverage = context.playerGameCoverage;
+    const observations = context.playerGameObservations;
+    const root = playerGameRoot(context.playerGameSet);
+    const hit = indexes.get(coverage);
+    if (hit && hit.observations === observations &&
+        Object.keys(root).every(key => root[key] === hit.root[key])) return hit;
+    const verifiedPlayerGames = verifyOrFail(
+      () => verifySealedPlayerGameSet({
+        root,
+        coverage: coverage.map(coverageEntry),
+        observations:
+          observations.map(playerGameObservation),
+      }),
+      "The live statistics refresh has invalid sealed player-game evidence."
+    );
+    const coveredPlayers = new Set();
+    const expectedCoverageByPair = new Map();
+    for (const entry of verifiedPlayerGames.coverageEvidence.preimage.coverage) {
+      coveredPlayers.add(entry.playerId);
+      if (entry.disposition === "expected_game") {
+        expectedCoverageByPair.set(`${entry.playerId}\u0000${entry.nhlGameId}`, entry);
+      }
+    }
+    const pending = [];
+    const currentPlayerGames = new Map();
+    for (const observation of
+      verifiedPlayerGames.observationEvidence.preimage.observations) {
+      const identity = `${observation.playerId}\u0000${observation.nhlGameId}`;
+      if (currentPlayerGames.has(identity)) {
+        fail(
+          MATCHUP_SCORING_SERVICE_CODES.playerGameStatisticsMissing,
+          "The current player-game evidence is ambiguous."
+        );
+      }
+      currentPlayerGames.set(identity, observation);
+      if (!["final", "postponed", "cancelled"].includes(observation.observedGameState)) {
+        pending.push(observation);
+      }
+    }
+
+    const index = { root, observations, coveredPlayers, expectedCoverageByPair, currentPlayerGames, pending };
+    if (Object.isFrozen(coverage) && Object.isFrozen(observations) &&
+        coverage.every(Object.isFrozen) && observations.every(Object.isFrozen)) {
+      indexes.set(coverage, index);
+    }
+    return index;
+  }
+
   function readScore(input, allowedStatuses, scoringRuleOverride) {
     const context = repository.readContext(input);
     if (!context) fail(MATCHUP_SCORING_SERVICE_CODES.contextMissing, "The matchup was not found.");
@@ -153,15 +205,7 @@ function createMatchupScoringService({ repository, expandedScoringEnabled = fals
         "The live statistics refresh is missing its sealed player-game evidence."
       );
     }
-    const verifiedPlayerGames = verifyOrFail(
-      () => verifySealedPlayerGameSet({
-        root: playerGameRoot(context.playerGameSet),
-        coverage: context.playerGameCoverage.map(coverageEntry),
-        observations:
-          context.playerGameObservations.map(playerGameObservation),
-      }),
-      "The live statistics refresh has invalid sealed player-game evidence."
-    );
+    const { coveredPlayers, expectedCoverageByPair, currentPlayerGames, pending } = playerGames(context);
     const source = describeLiveSource({
       nowMs: input.nowMs,
       completedAtMs: context.refresh.completed_at_ms,
@@ -173,23 +217,10 @@ function createMatchupScoringService({ repository, expandedScoringEnabled = fals
       list.push(player);
       playersByLock.set(player.matchup_roster_lock_id, list);
     }
-    const coverageByPlayer = new Map();
-    const expectedCoverageByPair = new Map();
-    for (const entry of verifiedPlayerGames.coverageEvidence.preimage.coverage) {
-      const entries = coverageByPlayer.get(entry.playerId) || [];
-      entries.push(entry);
-      coverageByPlayer.set(entry.playerId, entries);
-      if (entry.disposition === "expected_game") {
-        expectedCoverageByPair.set(
-          `${entry.playerId}\u0000${entry.nhlGameId}`,
-          entry
-        );
-      }
-    }
     for (const lock of context.locks) {
       if (lock.legal !== 1) continue;
       for (const player of playersByLock.get(lock.id) || []) {
-        if (!coverageByPlayer.has(player.player_id)) {
+        if (!coveredPlayers.has(player.player_id)) {
           fail(
             MATCHUP_SCORING_SERVICE_CODES.playerGameStatisticsMissing,
             "A legally locked player is missing current coverage evidence."
@@ -197,19 +228,6 @@ function createMatchupScoringService({ repository, expandedScoringEnabled = fals
         }
       }
     }
-    const currentPlayerGames = new Map();
-    for (const observation of
-      verifiedPlayerGames.observationEvidence.preimage.observations) {
-      const identity = `${observation.playerId}\u0000${observation.nhlGameId}`;
-      if (currentPlayerGames.has(identity)) {
-        fail(
-          MATCHUP_SCORING_SERVICE_CODES.playerGameStatisticsMissing,
-          "The current player-game evidence is ambiguous."
-        );
-      }
-      currentPlayerGames.set(identity, observation);
-    }
-
     const gameStatesBySnapshot = new Map();
     for (const row of context.gameStateObservations) {
       const rows =
@@ -443,8 +461,8 @@ function createMatchupScoringService({ repository, expandedScoringEnabled = fals
         if (game.startsAtMs >= context.matchup.week_starts_at_ms && game.startsAtMs < context.matchup.week_ends_at_ms) pendingWeekGames.add(game.nhlGameId);
       }
       const lockedIds = new Set(context.lockedPlayers.map((row) => row.player_id));
-      for (const row of currentPlayerGames.values()) {
-        if (row.nhlGameScheduledStartsAtMs >= context.matchup.week_starts_at_ms && row.nhlGameScheduledStartsAtMs < context.matchup.week_ends_at_ms && !["final", "postponed", "cancelled"].includes(row.observedGameState)) {
+      for (const row of pending) {
+        if (row.nhlGameScheduledStartsAtMs >= context.matchup.week_starts_at_ms && row.nhlGameScheduledStartsAtMs < context.matchup.week_ends_at_ms) {
           pendingWeekGames.add(row.nhlGameId);
           if (lockedIds.has(row.playerId)) pendingGameCount += 1;
         }

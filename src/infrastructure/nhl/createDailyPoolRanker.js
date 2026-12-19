@@ -2,7 +2,22 @@ const { calculateExpandedScore } = require("../../domain/statistics/expandedScor
 const { normalizeExpandedReports } = require("./normalizeExpandedReports");
 
 const MINUTE = 60_000;
-const PAGE_SIZE = 1000;
+const PAGE_SIZE = 100;
+
+function seasonRate({ seasonStatistics: stats }) {
+  return Number.isSafeInteger(stats?.gamesPlayed) && stats.gamesPlayed > 0 &&
+    Number.isSafeInteger(stats.fantasyPointsHundredths)
+    ? stats.fantasyPointsHundredths / stats.gamesPlayed : null;
+}
+
+function rankByRate(players, score) {
+  // A recorded average, even a negative one, ranks above an unplayed skater.
+  return [...players].sort((a, b) => {
+    const aScore = score(a), bScore = score(b);
+    return Number(bScore !== null) - Number(aScore !== null) || (bScore ?? 0) - (aScore ?? 0) ||
+      a.name.localeCompare(b.name, "en") || a.id.localeCompare(b.id);
+  });
+}
 
 function createDailyPoolRanker({ json, cached, getSchedule, statsBase, webBase }) {
   const lastGood = new Map();
@@ -12,7 +27,8 @@ function createDailyPoolRanker({ json, cached, getSchedule, statsBase, webBase }
     // original game classification for Hundo's even-strength scoring rule.
     const perGame = name === "penaltyShots";
     const sort = (perGame ? ["gameId", "playerId"] : ["playerId"]).map(property => ({ property, direction: "ASC" }));
-    const query = new URLSearchParams({ cayenneExp: "seasonId=" + season + " and gameTypeId=2",
+    // NHL season reports require a bounded range in this order, even for one season.
+    const query = new URLSearchParams({ cayenneExp: `gameTypeId=2 and seasonId<=${season} and seasonId>=${season}`,
       isAggregate: String(!perGame), isGame: String(perGame), limit: String(PAGE_SIZE), sort: JSON.stringify(sort) });
     const rows = [];
     let total;
@@ -20,8 +36,8 @@ function createDailyPoolRanker({ json, cached, getSchedule, statsBase, webBase }
       query.set("start", String(rows.length));
       const page = await json(statsBase + "/skater/" + name + "?" + query);
       if (!Number.isSafeInteger(page?.total) || page.total < 0 || page.total > 5000 ||
-          (total !== undefined && total !== page.total) || !Array.isArray(page.data) || page.data.length > PAGE_SIZE ||
-          rows.length + page.data.length > page.total || (!page.data.length && rows.length < page.total)) {
+          (total !== undefined && total !== page.total) || !Array.isArray(page.data) ||
+          page.data.length !== Math.min(PAGE_SIZE, page.total - rows.length)) {
         throw new Error("Incomplete NHL season category report");
       }
       total = page.total;
@@ -33,6 +49,7 @@ function createDailyPoolRanker({ json, cached, getSchedule, statsBase, webBase }
   async function load(season) {
     const [summary, realtime, scoring, penalties, penaltyShots] = await Promise.all(
       ["summary", "realtime", "scoringpergame", "penalties", "penaltyShots"].map(name => report(season, name)));
+    if (!summary.length) throw new Error("Empty NHL season report");
     const scoringGames = new Set(penaltyShots.filter(row => row.penaltyShotsGoals > 0).map(row => String(row.gameId)));
     const penaltyShotLandings = [];
     for (const id of scoringGames) {
@@ -54,6 +71,11 @@ function createDailyPoolRanker({ json, cached, getSchedule, statsBase, webBase }
   }
 
   return async function orderPlayerPool(date, players) {
+    // The room already has verified current-season totals. Use one snapshot for
+    // the whole pool, without a second NHL request on room reads or bids.
+    if (players.some(player => seasonRate(player) !== null)) return rankByRate(players, seasonRate);
+
+    // Only fall back to NHL reports when there are no usable local averages.
     let season, totals;
     try {
       season = await cached("rank-season:" + date, 24 * 60 * MINUTE, async () => {
@@ -62,20 +84,14 @@ function createDailyPoolRanker({ json, cached, getSchedule, statsBase, webBase }
         if (!/^\d{8}$/.test(key) || !schedule.games.every(game => game.season === key)) throw new Error("NHL season unavailable");
         return key;
       });
-      totals = await cached("rank-totals:" + season, 5 * MINUTE, () => load(season));
+      totals = await cached("stats:rank-totals:" + season, 5 * MINUTE, () => load(season));
     } catch {
       totals = lastGood.get(season);
     }
-    // Keep unplayed skaters after recorded averages, including negative ones.
-    // Previously verified ranks survive outages; equal averages remain stable.
-    const score = player => {
-      const row = totals?.get(player.id);
+    if (!totals) return [...players];
+    return rankByRate(players, player => {
+      const row = totals.get(player.id);
       return row?.gamesPlayed > 0 ? row[player.position === "D" ? "D" : "F"] / row.gamesPlayed : null;
-    };
-    return [...players].sort((a, b) => {
-      const aScore = score(a), bScore = score(b);
-      return Number(bScore !== null) - Number(aScore !== null) || (bScore ?? 0) - (aScore ?? 0) ||
-        a.name.localeCompare(b.name, "en") || a.id.localeCompare(b.id);
     });
   };
 }

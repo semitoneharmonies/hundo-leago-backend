@@ -2,7 +2,7 @@ const { createAnalyticsHealthReader } = require("../analytics/readAnalyticsHealt
 const { createAnalyticsHealthRouter, ANALYTICS_HEALTH_PATH } = require("../transport/http/createAnalyticsHealthRouter");
 const { createSqliteAdminAccountDirectoryReader } = require("../infrastructure/persistence/sqlite/SqliteAdminAccountDirectoryReader");
 const { createAdminAccountDirectoryRouter, ACCOUNT_DIRECTORY_PATH } = require("../transport/http/createAdminAccountDirectoryRouter");
-const { runStatisticsWorker } = require("../jobs/runStatisticsWorker");
+const { runStatisticsWorker, createPostRefreshQueue } = require("../jobs/runStatisticsWorker");
 const { createAggregateAnalyticsStore } = require("../analytics/createAggregateAnalyticsStore");
 const { createOperationalAnalyticsReader } = require("../analytics/readOperationalAnalytics");
 const { createAggregateAnalyticsRouter, aggregateAnalyticsEndpoints } = require("../transport/http/createAggregateAnalyticsRouter");
@@ -2440,7 +2440,13 @@ function createTargetServices({
     refreshOnRosterChange: !completedNhlAdapter,
     executionEnabled: !completedNhlAdapter || matchupProcessingEnabled,
   });
-  async function runPostRefresh(operation, fallback, options = {}) {
+  const enqueuePostRefresh = createPostRefreshQueue();
+  function runPostRefresh(operation, fallback, options = {}) {
+    // Each operation has one fixed set of options in this runtime. Sample the
+    // clock only when the worker actually starts, including a queued follow-up.
+    return enqueuePostRefresh(operation, () => executePostRefresh(operation, fallback, options));
+  }
+  async function executePostRefresh(operation, fallback, options) {
     const start = Date.now();
     try {
       const report = statisticsWorkerOptions
