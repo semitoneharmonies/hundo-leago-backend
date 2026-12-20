@@ -48,6 +48,7 @@ function projectRow(row) {
       authority: row.actor_authority,
       displayName: row.actor_display_name,
     }),
+    ...(row.tradeTeams ? { tradeTeams: Object.freeze(row.tradeTeams) } : {}),
     teamId: row.team_id,
     playerId: row.player_id,
     team: row.team_id

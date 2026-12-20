@@ -74,6 +74,13 @@ test("team activity filters preserve two- and three-team trade privacy through e
         const all = list({ category: "trade" }).activity;
         assert.deepEqual(all.map(item => item.type).sort(), [...expected].sort());
         assert(all.every(item => item.related.id === tradeId));
+        for (const entry of all) {
+          assert.deepEqual(entry.tradeTeams.map(team => team.id), teamIds);
+          assert(entry.tradeTeams.every(team => team.name && Object.keys(team).length === 2));
+        }
+        const memberFeed = activity.list({ leagueId: IDS.league, authenticated: authenticated(IDS.receivingManager),
+          query: { category: "trade" } }).activity;
+        assert.deepEqual(memberFeed.map(item => item.tradeTeams), all.map(item => item.tradeTeams));
         if (completed) {
           const execution = all.find(item => item.type === "trade_completed");
           assert(execution.metadata.assets.length > 0);

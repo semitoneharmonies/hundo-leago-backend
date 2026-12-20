@@ -168,6 +168,7 @@ function createRequestHash(command) {
         actorUserId: command.actorUserId,
         actorMembershipId: command.actorMembershipId,
         actorAuthority: command.actorAuthority,
+        ...(Object.hasOwn(command, "note") ? { note: command.note } : {}),
         ...(command.participantTeamIds ? { participantTeamIds: command.participantTeamIds } : {}),
         assets: command.assets.map(({ id, createdAtMs, ...asset }) => asset),
       }),
@@ -2231,6 +2232,11 @@ function createSqliteTradeProposalRepository({
     });
   }
 
+  function publicCreationMetadata(metadata) {
+    const { privateNote, ...visible } = metadata;
+    return Object.freeze(visible);
+  }
+
   function aggregate({ leagueId, tradeId, replayed }) {
     const trade = unique(
       findTradeStatement,
@@ -2248,6 +2254,7 @@ function createSqliteTradeProposalRepository({
         "The created trade aggregate is incomplete."
       );
     }
+    const metadata = JSON.parse(event.metadata_json);
     const assets = listTradeAssetsStatement.all({ leagueId, tradeId });
     if (assets.length < 2) {
       throw repositoryError(
@@ -2269,9 +2276,10 @@ function createSqliteTradeProposalRepository({
           })
         )
       ),
+      ...(metadata.privateNote ? { note: metadata.privateNote } : {}),
       event: Object.freeze({
         ...event,
-        metadata: Object.freeze(JSON.parse(event.metadata_json)),
+        metadata: publicCreationMetadata(metadata),
       }),
     });
   }
@@ -2283,13 +2291,14 @@ function createSqliteTradeProposalRepository({
   }
 
   function publicEditMetadata(metadata) {
-    const { revisionResult, idempotencyRequestId, previousAssets, assets, ...visible } = metadata;
+    const { privateNote, revisionResult, idempotencyRequestId, previousAssets, assets, ...visible } = metadata;
     return Object.freeze(visible);
   }
 
   function editAggregate(event, replayed) {
     const metadata = JSON.parse(event.metadata_json);
     return Object.freeze({ ...metadata.revisionResult, replayed,
+      ...(metadata.privateNote ? { note: metadata.privateNote } : {}),
       event: Object.freeze({ ...event, metadata: publicEditMetadata(metadata) }) });
   }
 
@@ -2360,6 +2369,7 @@ function createSqliteTradeProposalRepository({
     const senderEdit = { editCount: (senderEditProjection(command).senderEdit?.editCount || 0) + 1,
       lastEditedAtMs: command.createdAtMs };
     const metadata = { schemaVersion: 1, actorAuthority: command.actorAuthority,
+      privateNote: command.note ?? tradeVisibility.currentNote(command),
       previousVersion: original.version, version: after.trade.version, ...senderEdit,
       previousAssets: publicAssets(before.assets), assets: publicAssets(after.assets),
       idempotencyRequestId: command.idempotencyRequestId,
@@ -2452,6 +2462,7 @@ function createSqliteTradeProposalRepository({
     const eventMetadataJson = JSON.stringify({
       schemaVersion: 1,
       actorAuthority: command.actorAuthority,
+      ...(command.note ? { privateNote: command.note } : {}),
       assetIds: assets.map((asset) => asset.id),
       assetCount: assets.length,
       ...(counterTradeId === null ? {} : { counteredTradeId: counterTradeId }),
@@ -4087,6 +4098,7 @@ function createSqliteTradeProposalRepository({
                 metadata:
                   event.metadata_json === null
                     ? null
+                    : event.event_type === "proposal_created" ? publicCreationMetadata(JSON.parse(event.metadata_json))
                     : event.event_type === "proposal_edited" ? publicEditMetadata(JSON.parse(event.metadata_json))
                       : Object.freeze(JSON.parse(event.metadata_json)),
                 occurredAtMs: event.occurred_at_ms,

@@ -32,15 +32,25 @@ function createSqliteTradeVisibility(database) {
       : [proposal.proposingTeam, proposal.receivingTeam];
   }
 
-  function canViewDetails(proposal, viewer) {
-    if (Number.isSafeInteger(proposal.completedAtMs)) return true;
+  // Edits can share a timestamp. The saved proposal version orders revisions.
+  const noteStatement = database.prepare(`SELECT json_extract(metadata_json, '$.privateNote') AS note
+    FROM trade_events WHERE league_id = @leagueId AND trade_id = @tradeId
+      AND event_type IN ('proposal_created', 'proposal_edited')
+      AND json_type(metadata_json, '$.privateNote') = 'text'
+    ORDER BY COALESCE(json_extract(metadata_json, '$.version'), 1) DESC LIMIT 1`);
+  function currentNote(input) {
+    return noteStatement.get(input)?.note;
+  }
+
+  function canViewDetails(proposal, viewer, managerOnly = false) {
+    if (!managerOnly && Number.isSafeInteger(proposal.completedAtMs)) return true;
     if (!viewer.viewerUserId || !viewer.viewerMembershipId) return false;
     const input = { ...viewer, leagueId: proposal.leagueId };
     const authority = viewerStatement.get(input);
     if (!authority) return false;
     const teamIds = new Set(teams(proposal).map(team => team.id));
     if (managerStatement.all(input).some(row => teamIds.has(row.team_id))) return true;
-    if (!['proposed', 'awaiting_commissioner_approval'].includes(proposal.storageStatus)) return false;
+    if (managerOnly || !['proposed', 'awaiting_commissioner_approval'].includes(proposal.storageStatus)) return false;
     const commissioner = authority.platform_administrator === 1 ||
       (authority.permission_category === 'commissioner' && authority.commissioner_membership_id === viewer.viewerMembershipId);
     if (!commissioner) return false;
@@ -55,7 +65,12 @@ function createSqliteTradeVisibility(database) {
   }
 
   function project(proposal, viewer) {
-    if (canViewDetails(proposal, viewer)) return Object.freeze({ ...proposal, detailsVisible: true });
+    if (canViewDetails(proposal, viewer)) {
+      // Completed assets may become public. Negotiation notes never do.
+      const note = currentNote({ leagueId: proposal.leagueId, tradeId: proposal.id });
+      return Object.freeze({ ...proposal, detailsVisible: true,
+        ...(note && canViewDetails(proposal, viewer, true) ? { note } : {}) });
+    }
     // Allowlist prevents new asset-bearing fields or audit metadata leaking later.
     const result = { detailsVisible: false };
     for (const key of ['id', 'leagueId', 'seasonId', 'proposingTeam', 'receivingTeam',
@@ -90,7 +105,8 @@ function createSqliteTradeVisibility(database) {
         database.prepare("SELECT 1 FROM trade_events WHERE league_id = @leagueId AND trade_id = @tradeId AND event_type = 'proposal_edited' LIMIT 1").get(input);
       const visible = originalTermsSuperseded ? { ...row,
         metadata_json: JSON.stringify({ proposalId: row.related_id, originalTermsSuperseded: true }) } : row;
-      return proposalSummary ? Object.freeze({ ...visible, display_summary: proposalSummary }) : visible;
+      return Object.freeze({ ...visible, tradeTeams: involvedTeams,
+        ...(proposalSummary ? { display_summary: proposalSummary } : {}) });
     }
     // Preserve durable historical completion announcements whose original trade
     // was imported separately; a pending or unknown event never gets this bypass.
@@ -109,13 +125,13 @@ function createSqliteTradeVisibility(database) {
     const privateSummary = proposal
       ? `Trade proposal from ${proposal.proposingTeam.name} to ${recipients}${outcome}.`
       : 'Trade details are private until execution.';
-    return Object.freeze({ ...row, actor_user_id: null, actor_authority: null, actor_display_name: null,
+    return Object.freeze({ ...row, ...(proposal ? { tradeTeams: involvedTeams } : {}), actor_user_id: null, actor_authority: null, actor_display_name: null,
       team_id: null, team_name: null, player_id: null, player_full_name: null, reason: null,
       display_summary: proposalSummary || privateSummary,
       metadata_json: JSON.stringify({ proposalId: row.related_id, detailsVisible: false, teams: involvedTeams }),
     });
   }
-  return Object.freeze({ project, projectActivity });
+  return Object.freeze({ project, projectActivity, currentNote });
 }
 
 module.exports = { createSqliteTradeVisibility };

@@ -55,7 +55,7 @@ function normalizeNhlTeam(value) {
 
 function normalizeOwnership(value) {
   if (value === undefined || value === "all") return "all";
-  if (["free", "prospects", "signed"].includes(value)) return value;
+  if (["free", "free_or_mine", "prospects", "signed"].includes(value)) return value;
   failInput();
 }
 
@@ -238,6 +238,7 @@ function createLeaguePlayerReadService({
       providerActive: true,
       nhlTeam: canonicalNhlTeam,
       ownershipFilter: canonicalOwnership,
+      ...(canonicalOwnership === "free_or_mine" ? { managerMembershipId: authority.membershipId } : {}),
       minimumGames: canonicalMinimumGames,
       ...contractFilters,
       auctionEligible: false,

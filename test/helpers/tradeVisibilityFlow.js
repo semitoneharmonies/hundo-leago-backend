@@ -89,6 +89,44 @@ async function runTradeVisibilityFlow(t, { createRuntime, IDS, NOW_MS, authentic
     if (creation) assert(creation.summary.startsWith(`${detail.proposingTeam.name} sent a trade proposal to `));
   }
   async function scenario(name, run) { await t.test(name, async () => { db.exec('SAVEPOINT privacy'); runtime.setNow(NOW_MS); try { await run(); assert.deepEqual(db.pragma('foreign_key_check'), []); } finally { db.exec('ROLLBACK TO privacy; RELEASE privacy'); } }); }
+  await scenario('only participants receive current notes across HTTP create, edit and completion', async () => {
+    const terms = ordinaryCreationInput();
+    const before = db.serialize();
+    const invalid = await request('/trades', IDS.manager, { ...terms, note: 'X'.repeat(101) });
+    assert.equal(invalid.status, 400);
+    assert(before.equals(db.serialize()));
+    const created = await request('/trades', IDS.manager, { ...terms, note: 'Private opening note' });
+    assert.equal(created.status, 201);
+    const id = created.body.data.proposal.id;
+    const path = '/trades/' + id;
+    const note = 'Private revision';
+    assert.equal((await get(path, IDS.receivingManager)).proposal.note, 'Private opening note');
+    const edited = await fetch(base + path, { method: 'PUT', headers: {
+      'content-type': 'application/json', 'x-test-user': IDS.manager,
+      'idempotency-key': 'privacy-note-edit', 'if-match': '"1"',
+    }, body: JSON.stringify({ ...terms, note }) });
+    assert.equal(edited.status, 200);
+    assert.equal((await edited.json()).data.proposal.note, note);
+    for (const user of [IDS.manager, IDS.receivingManager, outsider, IDS.commissioner]) {
+      const expected = [IDS.manager, IDS.receivingManager].includes(user) ? note : undefined;
+      assert.equal((await get(path, user)).proposal.note, expected);
+      assert.equal((await get('/trades', user)).proposals.find(p => p.id === id).note, expected);
+      const feed = await get('/activity?category=trade', user);
+      assert.doesNotMatch(JSON.stringify(feed), /Private opening note|Private revision|privateNote/);
+      for (const item of feed.activity.filter(item => item.related.id === id)) {
+        assert.deepEqual(item.tradeTeams.map(team => team.id), [IDS.teamA, IDS.teamB]);
+      }
+    }
+    const accepted = await fetch(base + path + '/accept', { method: 'POST', headers: {
+      'content-type': 'application/json', 'x-test-user': IDS.receivingManager,
+      'idempotency-key': 'privacy-note-accept', 'if-match': '"2"',
+    }, body: '{}' });
+    assert.equal(accepted.status, 200);
+    await accepted.json();
+    const publicTrade = await get(path, outsider);
+    assert.equal(publicTrade.proposal.detailsVisible, true);
+    assert.doesNotMatch(JSON.stringify(publicTrade), /Private opening note|Private revision|privateNote/);
+  });
   for (const three of [false, true]) {
     await scenario(`${three ? 'three' : 'two'} teams: participant-only until actual execution`, async () => {
       const id = create(three);

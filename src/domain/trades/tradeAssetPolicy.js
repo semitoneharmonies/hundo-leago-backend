@@ -226,13 +226,26 @@ function validateSide(value) {
   return value.map(validateTradeAssetInput);
 }
 
+function proposalNote(input) {
+  if (!input || !Object.hasOwn(input, "note")) return {};
+  const { note } = input;
+  if (typeof note !== "string" || note.length > 200 || [...note].length > 100 ||
+      !note.isWellFormed() || CONTROL_PATTERN.test(note.replaceAll("\n", ""))) {
+    fail(TRADE_ASSET_CODES.inputInvalid);
+  }
+  // An omitted note preserves the previous value on edits. An empty string clears it.
+  return { note: note.trim() };
+}
+
 function validateTradeProposalCreationInput(input) {
-  if (input && Object.hasOwn(input, "participants")) return validateThreeTeamInput(input);
+  const noteFields = proposalNote(input);
+  if (input && Object.hasOwn(input, "participants")) return validateThreeTeamInput(input, noteFields);
   exactObject(input, [
     "proposingTeamId",
     "receivingTeamId",
     "proposingAssets",
     "receivingAssets",
+    ...Object.keys(noteFields),
   ]);
   const proposingTeamId = stableId(input.proposingTeamId);
   const receivingTeamId = stableId(input.receivingTeamId);
@@ -273,13 +286,14 @@ function validateTradeProposalCreationInput(input) {
   return Object.freeze({
     proposingTeamId,
     receivingTeamId,
+    ...noteFields,
     proposingAssets: Object.freeze(proposingAssets),
     receivingAssets: Object.freeze(receivingAssets),
   });
 }
 
-function validateThreeTeamInput(input) {
-  exactObject(input, ["proposingTeamId", "participants"]);
+function validateThreeTeamInput(input, noteFields) {
+  exactObject(input, ["proposingTeamId", "participants", ...Object.keys(noteFields)]);
   const proposingTeamId = stableId(input.proposingTeamId);
   if (!Array.isArray(input.participants) || input.participants.length !== 3) fail(TRADE_ASSET_CODES.assetCountInvalid);
   const teamIds = input.participants.map((side) => {
@@ -308,7 +322,7 @@ function validateThreeTeamInput(input) {
     }
     return Object.freeze({ teamId: side.teamId, assets: Object.freeze(assets) });
   });
-  return Object.freeze({ proposingTeamId, receivingTeamId: teamIds[1], participants: Object.freeze(participants) });
+  return Object.freeze({ ...noteFields, proposingTeamId, receivingTeamId: teamIds[1], participants: Object.freeze(participants) });
 }
 
 function assertNewTradeProposalAssetTypes(assets) {
@@ -421,6 +435,7 @@ function validateCreationFoundation(input) {
 
 function validateTradeProposalCreationCommand(input) {
   exactObject(input, [
+    ...(Object.hasOwn(input, "note") ? ["note"] : []),
     ...(Object.hasOwn(input, "participantTeamIds") ? ["participantTeamIds"] : []),
     "tradeId",
     "eventId",
@@ -505,6 +520,7 @@ function validateTradeProposalCreationCommand(input) {
   });
   return Object.freeze({
     ...foundation,
+    ...proposalNote(input),
     ...(participantTeamIds ? { participantTeamIds: Object.freeze([...participantTeamIds]) } : {}),
     tradeId: foundation.proposalId,
     eventId: stableId(input.eventId),

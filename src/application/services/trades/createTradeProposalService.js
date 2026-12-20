@@ -41,6 +41,7 @@ function projectResult(result) {
       seasonId: result.trade.season_id,
       proposingTeamId: result.trade.proposing_team_id,
       receivingTeamId: result.trade.receiving_team_id,
+      ...(result.note ? { note: result.note } : {}),
       ...(result.participants ? { participants: result.participants } : {}),
       creatingActor: Object.freeze({
         userId: result.trade.proposing_user_id,
@@ -137,6 +138,7 @@ function createTradeProposalService({
       createdAtMs,
     });
     const command = {
+      ...(Object.hasOwn(body, "note") ? { note: body.note } : {}),
       ...(body.participants ? { participantTeamIds: body.participants.map(side => side.teamId) } : {}),
       tradeId,
       eventId: secureRandom.id(),

@@ -50,6 +50,15 @@ const DEFAULT_CONTRACT_FILTERS = Object.freeze({
   contractType: "all",
   statisticsPeriod: null,
 });
+// Resolve "mine" from the authenticated league membership, before either cursor sort.
+const MY_TEAM_SQL = `(@ownershipFilter = 'free_or_mine' AND EXISTS (
+  SELECT 1 FROM leagues l
+  JOIN player_ownerships own ON own.league_id = l.id AND own.season_id = l.current_season_id
+  JOIN team_manager_assignments a ON a.league_id = l.id AND a.team_id = own.team_id
+  JOIN teams t ON t.league_id = l.id AND t.id = own.team_id AND t.status <> 'erased'
+  WHERE l.id = @leagueId AND own.player_id = players.id AND a.membership_id = @managerMembershipId
+    AND a.status = 'accepted' AND a.accepted_at_ms IS NOT NULL AND a.ended_at_ms IS NULL
+)) OR `;
 const CONTRACT_FILTER_SQL = `
   AND ((@ownershipFilter != 'signed' AND @minimumAavCents IS NULL
     AND @maximumAavCents IS NULL AND @remainingYears IS NULL
@@ -268,7 +277,8 @@ function createSqlitePlayerRepository({ database, currentNhlStatisticsSeason = n
         ")) " +
         CONTRACT_FILTER_SQL +
         "AND (@ownershipFilter IN ('all', 'signed') OR " +
-        "(@ownershipFilter = 'free' AND NOT EXISTS (" +
+        MY_TEAM_SQL +
+        "(@ownershipFilter IN ('free', 'free_or_mine') AND NOT EXISTS (" +
         "SELECT 1 FROM leagues AS free_league " +
         "JOIN player_ownerships AS free_ownership " +
         "ON free_ownership.league_id = free_league.id " +
@@ -356,7 +366,8 @@ function createSqlitePlayerRepository({ database, currentNhlStatisticsSeason = n
         ")) " +
         CONTRACT_FILTER_SQL +
         "AND (@ownershipFilter IN ('all', 'signed') OR " +
-        "(@ownershipFilter = 'free' AND NOT EXISTS (" +
+        MY_TEAM_SQL +
+        "(@ownershipFilter IN ('free', 'free_or_mine') AND NOT EXISTS (" +
         "SELECT 1 FROM leagues AS free_league " +
         "JOIN player_ownerships AS free_ownership " +
         "ON free_ownership.league_id = free_league.id " +
@@ -555,6 +566,7 @@ function createSqlitePlayerRepository({ database, currentNhlStatisticsSeason = n
           "providerActive",
           "nhlTeam",
           "ownershipFilter",
+          ...(options?.ownershipFilter === "free_or_mine" ? ["managerMembershipId"] : []),
           "minimumGames",
           "minimumAavCents",
           "maximumAavCents",
@@ -584,7 +596,10 @@ function createSqlitePlayerRepository({ database, currentNhlStatisticsSeason = n
           (typeof options.nhlTeam === "string" &&
             /^[A-Z]{2,4}$/.test(options.nhlTeam))
         ) ||
-        !["all", "free", "prospects", "signed"].includes(options.ownershipFilter) ||
+        !["all", "free", "free_or_mine", "prospects", "signed"].includes(options.ownershipFilter) ||
+        (options.ownershipFilter === "free_or_mine" &&
+          (options.auctionEligible || typeof options.managerMembershipId !== "string" ||
+            !CANONICAL_UUID_PATTERN.test(options.managerMembershipId))) ||
         !["all", "normal", "fantasy_elc"].includes(options.contractType) ||
         [options.minimumAavCents, options.maximumAavCents].some(
           (value) => value !== null && (!Number.isSafeInteger(value) || value < 0)
@@ -639,7 +654,7 @@ function createSqlitePlayerRepository({ database, currentNhlStatisticsSeason = n
             typeof options.leagueId === "string" &&
             CANONICAL_UUID_PATTERN.test(options.leagueId) &&
             options.ownershipTeamId === null &&
-            ["all", "free", "prospects", "signed"].includes(options.ownershipFilter)
+            ["all", "free", "free_or_mine", "prospects", "signed"].includes(options.ownershipFilter)
           ) ||
           (
             options.auctionEligible === true &&
@@ -683,6 +698,7 @@ function createSqlitePlayerRepository({ database, currentNhlStatisticsSeason = n
             nhlTeam: options.nhlTeam,
             nhlTeamAlias: NHL_TEAM_ALIASES[options.nhlTeam] ?? options.nhlTeam,
             ownershipFilter: options.ownershipFilter,
+            managerMembershipId: options.managerMembershipId ?? null,
             minimumGames: options.minimumGames,
             minimumAavCents: options.minimumAavCents,
             maximumAavCents: options.maximumAavCents,

@@ -16,7 +16,7 @@ const {
   "../../src/application/services/players/createLeaguePlayerReadService"
 );
 const {
-  createPlayerReadService,
+  createPlayerReadService, PlayerReadInputError,
 } = require(
   "../../src/application/services/players/createPlayerReadService"
 );
@@ -533,6 +533,37 @@ describe("league-scoped player read repository", () => {
 });
 
 describe("league-scoped player read service", () => {
+  test("free agents plus my team uses current assignments and excludes rivals before both cursor orders", (t) => {
+    const { database, service } = createRuntime(t);
+    const { repositories } = createSqliteRepositoryContext({ database });
+    const filters = { authenticated: authenticated(USER_A_ID), leagueId: LEAGUE_A_ID, ownership: "free_or_mine" };
+    const ids = options => service.list({ ...filters, ...options }).players.map(p => p.id);
+    assert.deepEqual(ids({}), [PLAYER_TWO_ID]);
+    repositories.team_manager_assignments.insert({
+      id: uuid(950), league_id: LEAGUE_A_ID, team_id: TEAM_A_ID, membership_id: uuid(1004),
+      user_id: USER_A_ID, assigned_by_user_id: USER_A_ID, status: "accepted", assigned_at_ms: NOW_MS,
+      accepted_at_ms: NOW_MS, ended_at_ms: null, version: 1,
+    });
+    const rival = uuid(951), player = uuid(952);
+    repositories.teams.insert({ ...database.prepare("SELECT * FROM teams WHERE id=?").get(TEAM_A_ID),
+      id: rival, name: "Rival", name_normalized: "rival" });
+    insertPlayer(createSqlitePlayerRepository({ database }), player, "Aaa Rival", "952");
+    repositories.player_ownerships.insert({ ...database.prepare("SELECT * FROM player_ownerships WHERE id=?").get(uuid(700)),
+      id: uuid(953), player_id: player, team_id: rival });
+    const before = database.serialize();
+    for (const sort of ["name", "fantasyPoints"]) {
+      const first = service.list({ ...filters, sort, limit: 1 });
+      const last = service.list({ ...filters, sort, limit: 1, cursor: first.page.nextCursor });
+      assert.deepEqual([...first.players, ...last.players].map(p => p.id).sort(), [PLAYER_ONE_ID, PLAYER_TWO_ID].sort());
+      assert.equal(last.page.hasMore, false);
+    }
+    assert.deepEqual(ids({ position: "F" }), [PLAYER_ONE_ID]);
+    assert.deepEqual(ids({ ownership: "free" }), [PLAYER_TWO_ID]);
+    assert.deepEqual(ids({ leagueId: LEAGUE_B_ID, authenticated: authenticated(USER_B_ID) }).sort(), [PLAYER_TWO_ID, player].sort());
+    assert.throws(() => ids({ teamId: rival }), PlayerReadInputError);
+    assert(before.equals(database.serialize()));
+  });
+
   test("matches all 32 NHL teams and provider aliases before both cursor orders without writes", (t) => {
     const runtime = createRuntime(t);
     const repository = createSqlitePlayerRepository({ database: runtime.database });

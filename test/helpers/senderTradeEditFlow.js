@@ -49,6 +49,57 @@ async function runSenderTradeEditFlow(t, { createRuntime, IDS, NOW_MS, authentic
     ] };
   }
 
+  await scenario("optional note is bounded, versioned and restricted to participant managers", async () => {
+    thirdTeam();
+    const before = db.serialize();
+    const limit = "\u{1F3D2}".repeat(100);
+    for (const note of [limit + "x", null, 4, [], "abc\0def", "\ud800"]) {
+      assert.throws(() => create({ ...ordinaryCreationInput(), note }), e => e.reasonCode === "TRADE_ASSET_INPUT_INVALID");
+    }
+    assert(before.equals(db.serialize()), "invalid notes cannot write");
+    const offer = note => runtime.service.create({ leagueId: IDS.league, authenticated: authenticated(),
+      idempotencyKey: "same-create-note", input: { ...ordinaryCreationInput(), note } });
+    const created = offer(limit);
+    const id = created.proposal.id;
+    assert.equal(created.proposal.note, limit);
+    assert(!JSON.stringify(created.event).includes(limit));
+    assert.equal(offer(limit).replayed, true);
+    assert.throws(() => offer("new note"), e => e.reasonCode === "TRADE_ASSET_IDEMPOTENCY_CONFLICT");
+    const check = note => {
+      const unchanged = db.serialize();
+      assert.equal(detail(id).note, note);
+      assert.equal(detail(id, IDS.receivingManager).note, note);
+      assert.equal(runtime.repository.listVisible({ leagueId: IDS.league, viewerUserId: IDS.receivingManager,
+        viewerMembershipId: IDS.receivingMembership }).find(p => p.id === id)?.note, note);
+      assert.equal(detail(id, managerC).note, undefined);
+      assert(!JSON.stringify(detail(id).history).includes("privateNote"));
+      assert(unchanged.equals(db.serialize()));
+    };
+    check(limit);
+    const text = "Room for a pick?\nI can retain 25%.";
+    const edited = edit(id, 1, { ...changedInput(), note: text }, "first-note");
+    assert.equal(edited.proposal.note, text);
+    assert(!JSON.stringify(edited.event).includes("privateNote"));
+    assert.throws(() => edit(id, 1, { ...changedInput(), note: "different" }, "first-note"),
+      e => e.reasonCode === "TRADE_ASSET_IDEMPOTENCY_CONFLICT");
+    check(text);
+    edit(id, 2, changedInput(300));
+    check(text);
+    edit(id, 3, { ...changedInput(300), note: "" });
+    check(undefined);
+    edit(id, 4, { ...changedInput(300), note: "NegotiationOnly" });
+    check("NegotiationOnly");
+    await accept(id, 5);
+    const outsider = detail(id, managerC);
+    assert.equal(outsider.detailsVisible, true);
+    assert.doesNotMatch(JSON.stringify(outsider), /privateNote|NegotiationOnly|Room for a pick/);
+    for (const table of ["notifications", "outbox_events", "league_activity"]) {
+      const data = JSON.stringify(db.prepare("SELECT * FROM " + table).all());
+      assert(!data.includes(limit));
+      assert.doesNotMatch(data, /privateNote|NegotiationOnly|Room for a pick/);
+    }
+  });
+
   await scenario("same identity, original timing, atomic audit/publication and exact replay survive a later edit", async () => {
     const original = create(), ownership = sourceState(db);
     runtime.setNow(NOW_MS + 1000);
@@ -116,7 +167,9 @@ async function runSenderTradeEditFlow(t, { createRuntime, IDS, NOW_MS, authentic
 
   await scenario("three-team edits ignore proposer consent and lock after the first invited acceptance", async () => {
     thirdTeam(); db.prepare("UPDATE draft_picks SET current_owner_team_id = ? WHERE id = ?").run(teamC, IDS.draftPick);
-    const original = create(threeTeamInput()), ownership = sourceState(db);
+    const original = create({ ...threeTeamInput(), note: "Shared with all three" }), ownership = sourceState(db);
+    assert.equal(detail(original.id, managerC).note, "Shared with all three");
+    assert.equal(detail(original.id, IDS.receivingManager).note, "Shared with all three");
     const revised = edit(original.id, 1, threeTeamInput(200));
     assert.deepEqual(revised.proposal.participants.map(p => p.decision), ["accepted", "pending", "pending"]);
     await accept(original.id, 2);
