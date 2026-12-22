@@ -114,6 +114,33 @@ test('authenticated registration and public discovery, operator-only scoring, no
   assert.equal(changes(),state)
 })
 
+test('lobby counts include the commissioner and show only current names in seat order, without writes',t=>{
+  const x=setup(t)
+  const {code}=x.create(guest)
+  const other=x.create(outsider).code
+  assert.deepEqual(x.api.event(host).openRooms.find(r=>r.code===code).managerNames,[guest.name])
+  x.join(host,code)
+  x.db.prepare('UPDATE users SET display_name=? WHERE id=?').run('Winter',guest.id)
+  const changes=()=>x.db.prepare('SELECT total_changes() AS writes').get().writes
+  const before=changes()
+  const lobby=x.api.event(host)
+  const joined={code,title:'Winter Cup',mode:'local',managers:2,managerNames:['Winter',host.name]}
+  assert.deepEqual(lobby.rooms,[joined])
+  assert.deepEqual(lobby.openRooms.map(r=>[r.code,r.managers,r.managerNames]),[[other,1,[outsider.name]]])
+  const [open]=x.api.event(outsider).openRooms
+  assert.equal(open.code,code)
+  assert.equal(open.managers,2)
+  assert.deepEqual(open.managerNames,joined.managerNames)
+  assert.deepEqual(Object.keys(open).sort(),['capacity','code','defence','flex','forwards','managerNames','managers','minBid','openingMinutes','title'])
+  assert.equal(changes(),before)
+  x.time(first.opensAt)
+  x.bid(host,code,x.player('CAN'),4)
+  const afterBid=changes()
+  assert.deepEqual(x.api.event(guest).rooms,[joined])
+  assert.deepEqual(x.api.event(outsider).openRooms,[])
+  assert.equal(changes(),afterBid)
+})
+
 test('clock alerts are durable and atomic before the first bid, without notifying void rooms',t=>{
   const x=setup(t)
   const {code}=x.create(host)

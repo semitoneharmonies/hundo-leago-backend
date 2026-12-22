@@ -33,6 +33,13 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
   const recent=db.prepare(`SELECT r.code, json_extract(r.data,'$.title') AS title,
     json_extract(r.data,'$.practice') AS practice FROM tourno_seats s
     JOIN tourno_rooms r ON s.code=r.code WHERE s.user_id=? ORDER BY s.joined_at_ms DESC,s.code LIMIT 100`)
+  // Read only the visible rooms in one batch. Member order keeps the commissioner
+  // first even when multiple seats share a timestamp. Resolve names at read time.
+  const lobbyManagers=db.prepare(`SELECT r.code, u.display_name AS name
+    FROM json_each(?) visible CROSS JOIN tourno_rooms r ON r.code=visible.value
+    CROSS JOIN json_each(r.data,'$.members') m
+    LEFT JOIN tourno_seats s ON s.code=r.code AND s.user_id=json_extract(m.value,'$.accountId')
+    LEFT JOIN users u ON u.id=s.user_id ORDER BY visible.key,m.key`)
   function authenticate(actor){
     if(!actor?.id||!actor.name)reject(401,'SIGN_IN_REQUIRED','Sign in to Hundo to play Tourno.')
   }
@@ -172,6 +179,14 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
       const now=clock()
       const verified=feed.readFeed()
       const openRooms=service.listOpenRooms({actor,verified,now})
+      const visible=new Map([...rooms,...openRooms].map(room=>[room.code,room]))
+      if(visible.size){
+        for(const room of visible.values())room.managerNames=[]
+        for(const {code,name} of lobbyManagers.all(JSON.stringify([...visible.keys()]))){
+          visible.get(code).managerNames.push(name||'Former manager')
+        }
+        for(const room of visible.values())room.managers=room.managerNames.length
+      }
       return {rooms,openRooms,feed:'configured',canScore:actor.isAdmin===true,pools:{provider:poolCounts(verified.players)},countries,puckDrop,schedule:verified.games,now}
     },
     room(actor,code){
