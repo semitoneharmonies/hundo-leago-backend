@@ -313,6 +313,7 @@ const RESET_NEVER_IMPORT_POLICY = deepFreeze([
 // migrate before importing. Shared environments apply migrations 0023 and
 // later only after the approved reset has completed.
 const RESET_V1_POST_RESET_TABLE_POLICY = deepFreeze([
+  ...["tourno_rooms", "tourno_seats", "tourno_reports"].map(tableName => ({ tableName, introducedByMigrationId: 100, treatment: "require_empty" })),
   { tableName: "dead_cap_ledger", introducedByMigrationId: 98, treatment: "require_empty" },
   ...["mr_boni_runs", "mr_boni_bests", "mr_boni_guest_runs", "mr_boni_guest_bests"].map(tableName => ({ tableName, introducedByMigrationId: 96, treatment: "require_empty" })),
   ...["tip_jar_runs", "tip_jar_bests"].map(tableName => ({ tableName, introducedByMigrationId: 94, treatment: "require_empty" })),

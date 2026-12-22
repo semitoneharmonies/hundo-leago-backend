@@ -8,6 +8,7 @@ const { createOperationalAnalyticsReader } = require("../analytics/readOperation
 const { createAggregateAnalyticsRouter, aggregateAnalyticsEndpoints } = require("../transport/http/createAggregateAnalyticsRouter");
 const { createDailyService } = require("../daily/createDailyService");
 const { createDailyPlayerDetails } = require("../daily/createDailyPlayerDetails");
+const { createHundoTournoRouter, tournoEndpoints } = require("../transport/http/createHundoTournoRouter");
 const { createHundoDailyRouter, dailyEndpoints } = require("../transport/http/createHundoDailyRouter");
 const { createNhlLiveGameAdapter } = require('../infrastructure/nhl/NhlLiveGameAdapter');
 const { createNhlLiveStatisticsService } = require('../application/services/statistics/createNhlLiveStatisticsService');
@@ -866,6 +867,7 @@ const TARGET_ENDPOINTS = Object.freeze([
   ["GET", ACCOUNT_DIRECTORY_PATH, "adminAccountDirectory"],
   ["GET", ANALYTICS_HEALTH_PATH, "analyticsHealth"],
   ...aggregateAnalyticsEndpoints.map(([method, path]) => [method, path, "aggregateAnalytics"]),
+  ...tournoEndpoints.map(([method, path]) => [method, path, "hundoTourno"]),
   ...dailyEndpoints.map(([method, path]) => [method, path, "hundoDaily"]),
   ...playerInsightsEndpoints.map(([method, path]) => [method, path, "playerInsights"]),
   ["GET", "/api/v1/leagues/:leagueId/tip-jar/leaderboard", "tipJar"],
@@ -3471,6 +3473,7 @@ function createTargetRouters({
   accountDirectory = null,
   analyticsHealth = null,
   daily,
+  tourno,
   dailyActor,
   dailyPlayerDetails = null,
   securityFoundations,
@@ -3518,6 +3521,11 @@ function createTargetRouters({
       store: aggregateAnalytics, adminSecurity: dailySecurity,
       platformAuthorization: services.authorizations.platform,
       isAllowedOrigin: config.isAllowedFrontendOrigin, clock: () => securityFoundations.clock.nowMs(),
+    }),
+    hundoTourno: createHundoTournoRouter({
+      requestSecurity: dailySecurity, service: tourno, getActor: dailyActor,
+      platformAuthorization: services.authorizations.platform,
+      nowMs: () => securityFoundations.clock.nowMs(),
     }),
     hundoDaily: createHundoDailyRouter({
       requestSecurity: dailySecurity, service: daily, getActor: dailyActor,
@@ -3880,6 +3888,10 @@ function createTargetRuntime({
       });
     },
   });
+  const tourno = require("../tourno/accounts.mjs").createTournoAccounts({
+    database, daily, notificationWriter: repositories.notificationWriter,
+    clock: () => securityFoundations.clock.nowMs(),
+  });
   const transport = createTargetRouters({
     analyticsHealth: createAnalyticsHealthReader({ database,
       dailyFilename: database.name && !database.memory ? require("node:path").resolve(database.name) + ".hundo-daily.sqlite3" : ":memory:",
@@ -3888,6 +3900,7 @@ function createTargetRuntime({
     accountDirectory: createSqliteAdminAccountDirectoryReader({ database }),
     aggregateAnalytics,
     daily,
+    tourno,
     dailyPlayerDetails: createDailyPlayerDetails({ playerRepository: repositories.players, currentNhlSeason: currentSeason.nhlSeasonKey }),
     dailyActor(session) {
       return { id: session.user.id, name: session.user.displayName,
@@ -3930,8 +3943,9 @@ function createTargetRuntime({
   return Object.freeze({
     app,
     daily,
+    tourno,
     aggregateAnalytics,
-    close: () => { try { daily.close(); } finally { aggregateAnalytics.close(); } },
+    close: () => { tourno.close(); try { daily.close(); } finally { aggregateAnalytics.close(); } },
     migrationState,
     migrationsDirectory,
     repositories,

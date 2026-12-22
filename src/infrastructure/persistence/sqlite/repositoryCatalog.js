@@ -28,6 +28,9 @@ function repositoryDefinition(
 }
 
 const DEFINITIONS = [
+  repositoryDefinition("tourno_rooms", REPOSITORY_SCOPES.global, { keyColumn: "code" }),
+  repositoryDefinition("tourno_seats", REPOSITORY_SCOPES.global, { keyColumn: "user_id" }),
+  repositoryDefinition("tourno_reports", REPOSITORY_SCOPES.global, { keyColumn: "game_id" }),
   repositoryDefinition("dead_cap_ledger", REPOSITORY_SCOPES.requiredLeague, { keyColumn: "sequence" }),
   repositoryDefinition("mr_boni_guest_runs", REPOSITORY_SCOPES.global, { versioned: true }),
   repositoryDefinition("mr_boni_guest_bests", REPOSITORY_SCOPES.global),
@@ -747,7 +750,7 @@ validateRepositoryCatalog(DEFINITIONS);
 
 const REPOSITORY_CATALOG = Object.freeze([...DEFINITIONS]);
 // Retired reset/restore protocols remain pinned to their original table set.
-const SCHEMA_54_REPOSITORY_CATALOG = Object.freeze(REPOSITORY_CATALOG.filter(({ tableName }) => tableName !== "dead_cap_ledger" && !tableName.startsWith("mr_boni_") && !tableName.startsWith("tip_jar_") && tableName !== "goon_draft_scheduling_receipts" && !tableName.startsWith("push_")).filter(
+const SCHEMA_54_REPOSITORY_CATALOG = Object.freeze(REPOSITORY_CATALOG.filter(({ tableName }) => !tableName.startsWith("tourno_") && tableName !== "dead_cap_ledger" && !tableName.startsWith("mr_boni_") && !tableName.startsWith("tip_jar_") && tableName !== "goon_draft_scheduling_receipts" && !tableName.startsWith("push_")).filter(
   ({ tableName }) => tableName !== "quote_submissions" && !tableName.startsWith('league_reset_') && !tableName.startsWith('league_help_') && tableName !== 'league_management_actions' && tableName !== 'league_scoring_rules' && tableName !== 'league_auction_schedule_changes' && tableName !== 'league_calendar_changes' && tableName !== 'league_private_reveals' && tableName !== 'fad_auction_clock_changes' && tableName !== 'auction_timing_changes' && tableName !== 'league_trade_deadline_changes' && !tableName.startsWith('fad_auction_cutoff_') && tableName !== "fad_timing_changes" && !tableName.startsWith("fad_deadline_") && !tableName.startsWith("player_injury_") && !["league_communications", "trade_participants", "expanded_stat_refreshes", "expanded_stat_totals", "expanded_player_game_stats"].includes(tableName) && !tableName.startsWith("player_injury_") && !tableName.startsWith("shared_game_evidence_") && !["compact_stat_refreshes", "shared_stat_total_changes", "shared_empty_coverage_sets", "nhl_completed_game_cache", "stat_refresh_payload_retirements", "trade_participants", "expanded_stat_refreshes", "expanded_stat_totals", "expanded_player_game_stats"].includes(tableName)
 ));
 
@@ -756,6 +759,7 @@ function getRepositoryCatalogForSchemaVersion(schemaVersion) {
     throw repositoryError(REPOSITORY_ERROR_CODES.schemaIncompatible, "A migrated database schema is required.");
   }
   return [54, 55, 56].includes(schemaVersion) ? SCHEMA_54_REPOSITORY_CATALOG : REPOSITORY_CATALOG.filter(({ tableName }) =>
+    (schemaVersion >= 100 || !tableName.startsWith("tourno_")) &&
     (schemaVersion >= 98 || tableName !== "dead_cap_ledger") &&
     (schemaVersion >= 97 || !tableName.startsWith("player_injury_realtime_")) &&
     (schemaVersion >= 96 || !tableName.startsWith("mr_boni_")) &&

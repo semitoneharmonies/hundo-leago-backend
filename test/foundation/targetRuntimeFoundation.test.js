@@ -1844,12 +1844,20 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
 });
 
 describe("M3-19 exact target endpoint dispatch", () => {
-  test("declares 261 unique method/path contracts across the exact router set", () => {
-    assert.equal(TARGET_ENDPOINTS.length, 261);
+  test("declares 266 unique method/path contracts across the exact router set", () => {
+    assert.equal(TARGET_ENDPOINTS.length, 266);
+    assert.deepEqual(TARGET_ENDPOINTS.filter(({ routerKey }) => routerKey === "hundoTourno")
+      .map(({ method, path }) => method + " " + path).sort(), [
+      "GET /api/v1/tourno/event",
+      "GET /api/v1/tourno/reports",
+      "GET /api/v1/tourno/room",
+      "POST /api/v1/tourno/command",
+      "POST /api/v1/tourno/reports",
+    ]);
     assert.equal(
       new Set(TARGET_ENDPOINTS.map(({ method, path }) => `${method} ${path}`))
         .size,
-      261
+      266
     );
     assert.deepEqual(TARGET_ROUTER_KEYS, [
       "accountProfile",
@@ -1871,6 +1879,7 @@ describe("M3-19 exact target endpoint dispatch", () => {
       "freeAgentDraft",
       "guidedLeagueReset",
       "hundoDaily",
+      "hundoTourno",
       "leagueAnnouncement",
       "leagueAuctionSchedule",
       "leagueCalendar",
@@ -2225,7 +2234,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     const options = runtimeOptions(database);
     const runtime = createTargetRuntime(options);
     assert.equal(runtime.migrationState.status, "exact");
-    assert.equal(runtime.migrationState.userVersion, 99);
+    assert.equal(runtime.migrationState.userVersion, 100);
     assert.equal(
       typeof runtime.services.league.auctionResolution.resolveDue,
       "function"
@@ -3161,7 +3170,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     assert.equal(job.created_at_ms, NOW_MS);
     assert.equal(job.updated_at_ms, NOW_MS);
     assert.equal(job.version, 1);
-    assert.equal(TARGET_ENDPOINTS.length, 261);
+    assert.equal(TARGET_ENDPOINTS.length, 266);
   });
 
   for (const dailyStaging of [false, true]) test(`runs FAD readiness through the composed target runtime and opens every Candidate Card atomically (daily staging: ${dailyStaging})`, async (t) => {
