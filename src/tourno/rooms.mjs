@@ -193,7 +193,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
           else{
             check(me===room.members[0].id,'Only the host can do this.')
             if(action==='start'){
-              throw new Error('The opening auction starts automatically on Dec 23 at 10 am Vancouver time.')
+              throw new Error('The opening auction starts automatically on Dec 22 at 8 pm Vancouver time.')
             }else if(action==='fill'){
               check(!room.windows?.length,'The opening auction has ended.')
               finishPractice(room,players,now,input.leaveOpen===true)

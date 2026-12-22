@@ -14,15 +14,31 @@ function auctionDay(date){
   const opensAt=Date.parse(date+'T10:00:00-07:00')
   return {opensAt,endsAt:opensAt+auctionMinutes*60_000}
 }
+const secondDay=auctionDay('2026-12-23')
+const opening={
+  opensAt:Date.parse('2026-12-22T20:00:00-07:00'),
+  pauseAt:Date.parse('2026-12-23T00:00:00-07:00'),
+  resumesAt:secondDay.opensAt,
+  endsAt:secondDay.endsAt
+}
 export const auctionSchedule={
-  0:auctionDay('2026-12-23'),
+  0:opening,
   20:auctionDay('2027-01-01'),
   25:auctionDay('2027-01-03')
 }
-const tournoClock={openingMinutes:auctionMinutes,lotSeconds:3*3600,bankMinutes:auctionMinutes,bankLotSeconds:3*3600}
+export function auctionPaused(slot,now){
+  return slot?.pauseAt<=now && now<slot.resumesAt
+}
+// Only the part of the overnight break between now and this deadline is idle.
+export function biddingTimeLeft(slot,until,now){
+  const idle=slot?.pauseAt==null?0:Math.max(0,Math.min(until,slot.resumesAt)-Math.max(now,slot.pauseAt))
+  return Math.max(0,until-now-idle)
+}
+const openingMinutes=biddingTimeLeft(opening,opening.endsAt,opening.opensAt)/60_000
+const tournoClock={openingMinutes,lotSeconds:3*3600,bankMinutes:auctionMinutes,bankLotSeconds:3*3600}
 export function usesAuctionCalendar(room){
   // Previously started rooms retain their original rules snapshot.
-  return !room.practice && room.rules?.openingMinutes===auctionMinutes
+  return !room.practice && [openingMinutes,auctionMinutes].includes(room.rules?.openingMinutes)
 }
 export const rosterTiers=[
   {min:2,max:2,forwards:18,defence:10,flex:2},
@@ -53,7 +69,7 @@ export const fields={
 export function defaultRules(format='tourno',mode){
   if(typeof format!=='string'||!Object.hasOwn(clocks,format))throw new Error('Unsupported tournament format.')
   return {managers:mode==='practice'?3:6,budget:salaryCap,minBid:1,...roster,
-    ...tournoClock,bankRounds:rounds.map(r=>r.after),
+    ...tournoClock,openingMinutes:mode==='practice'?auctionMinutes:openingMinutes,bankRounds:rounds.map(r=>r.after),
     goal:1.25,assist:1,defenceBonus:0,playoffMultiplier:1,medalMultiplier:1}
 }
 export function rulesFor(room){
@@ -128,6 +144,8 @@ export function validateRules(input={},format,mode,pool){
   rules.bankRounds=defaults.bankRounds
   for(const [key,[min,max,step,label]] of Object.entries(fields)){
     const n=rules[key]
+    // Preserve continuous practice clocks and accept the old shared-room request.
+    if(key==='openingMinutes' && n===auctionMinutes)continue
     // The old 2–10 range describes the simulator's human and nine rivals.
     // A shared client can send its old seat preference but cannot set a cap.
     if(key==='managers'&&mode!=='practice'){

@@ -1,4 +1,9 @@
-import { bidEditLimit, rosterSize, rulesFor, vacancies } from './rules.mjs';
+import { auctionPaused, auctionSchedule, bidEditLimit, rosterSize, rulesFor, vacancies } from './rules.mjs';
+
+const opening = auctionSchedule[0];
+function splitOpening(room) {
+  return !room.practice && !room.windows?.length && room.startedAt === opening.opensAt;
+}
 
 const slots = (rules, position) => position === 'F' ? rules.forwards : rules.defence;
 
@@ -75,15 +80,17 @@ function inspect(room, players, now) {
     const funded = [...teams.values()].filter(team => team.spent > 0).length;
     phase = !bank && !room.practice && funded < 2 ? 'void' : 'locked';
   }
-  return { teams, pool, open, phase, endsAt, bank, rules };
+  const paused = phase === 'auction' && splitOpening(room) && auctionPaused(opening, now);
+  return { teams, pool, open, phase, paused, endsAt, bank, rules };
 }
 
 export function auctionView(room, players, memberId, now) {
-  const { teams, open, phase, endsAt, pool, rules } = inspect(room, players, now);
+  const { teams, open, phase, paused, endsAt, pool, rules } = inspect(room, players, now);
   const self = teams.get(memberId);
-  const canBid = self && phase === 'auction';
+  const canBid = self && phase === 'auction' && !paused;
   return {
-    phase, endsAt: endsAt ?? null,
+    phase, paused, endsAt: endsAt ?? null,
+    ...(splitOpening(room) ? { pauseAt: opening.pauseAt, resumesAt: opening.resumesAt } : {}),
     members: room.members.map(({ id, name, bot }) => {
       const { spent, roster } = teams.get(id);
       return { id, name, bot: Boolean(bot), spent, roster };
@@ -109,7 +116,11 @@ export function auctionView(room, players, memberId, now) {
 function nominate(room, playerId, memberId, amount, now) {
   const bank = room.windows?.at(-1);
   const { bankLotSeconds, lotSeconds, flex } = rulesFor(room);
-  const expiry = now + (bank ? bankLotSeconds : lotSeconds) * 1000;
+  let expiry = now + (bank ? bankLotSeconds : lotSeconds) * 1000;
+  // Persist the actual signing instant once. A bid due exactly at midnight settles then.
+  if (splitOpening(room) && now < opening.pauseAt && expiry > opening.pauseAt) {
+    expiry += opening.resumesAt - opening.pauseAt;
+  }
   const deadline = (bank ?? room).endsAt;
   if (flex != null && expiry > deadline) throw new Error('New players need 3 hours. Bid on a player already up for auction.');
   const endsAt = Math.min(expiry, deadline);
@@ -134,7 +145,7 @@ export function startAuction(room, players, now) {
     throw new Error(`Each manager needs ${rosterSize(rules)} skaters including ${rules.forwards} forwards and ${rules.defence} on defence.`);
   }
   room.startedAt = now;
-  room.endsAt = now + rules.openingMinutes * 60_000;
+  room.endsAt = splitOpening(room) ? opening.endsAt : now + rules.openingMinutes * 60_000;
   if (!room.practice) return;
 
   // Open one forward and one defender per bot, favouring distinct countries.
@@ -173,7 +184,8 @@ function close(room, now) {
 }
 
 export function bid(room, players, memberId, playerId, amount, now) {
-  const { teams, pool, phase, bank, rules } = inspect(room, players, now);
+  const { teams, pool, phase, paused, bank, rules } = inspect(room, players, now);
+  if (paused) throw new Error('Bidding is paused until 10 am Vancouver time.');
   if (phase !== 'auction') throw new Error('Bidding is closed.');
   const team = teams.get(memberId);
   if (!team || room.members.find(m => m.id === memberId).bot) throw new Error('Join this auction before bidding.');

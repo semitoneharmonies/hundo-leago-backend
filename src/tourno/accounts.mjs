@@ -3,7 +3,7 @@ import {createRoomService} from './rooms.mjs'
 import {countries,puckDrop} from './tournament.mjs'
 import {poolCounts} from './rules.mjs'
 import {createFeed} from './feed.mjs'
-import {auctionSchedule} from './rules.mjs'
+import {auctionPaused,auctionSchedule} from './rules.mjs'
 import {verifyBankHistory} from './bank.mjs'
 
 function reject(status,code,message){
@@ -112,7 +112,7 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
   // the notification and per-room receipt atomic across retries and restarts.
   function tick(){
     const now=clock()
-    const slot=Object.entries(auctionSchedule).find(([,s])=>now>=s.opensAt&&now<s.endsAt)
+    const slot=Object.entries(auctionSchedule).find(([,s])=>now>=s.opensAt&&now<s.endsAt&&!auctionPaused(s,now))
     if(!slot)return
     const after=Number(slot[0])
     const key=after?'openBank:'+after:'start'
