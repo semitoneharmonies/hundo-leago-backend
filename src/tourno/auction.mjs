@@ -204,6 +204,7 @@ export function bid(room, players, memberId, playerId, amount, now) {
   if (previous?.amount === amount) return;
   if (previous && rules.flex == null) throw new Error('Your sealed bid is binding.');
   if (previous && team.editsLeft <= 0) throw new Error(`You have used all ${bidEditLimit} bid edits for this tournament.`);
+  if (previous && amount < previous.amount) throw new Error('You can only raise an existing bid.');
   const max = limit(team, player.position, previous?.amount);
   if (bank && team.spent + team.reserved - (previous?.amount ?? 0) + amount > rules.budget) {
     throw new Error('Your cap space must cover every open bid.');

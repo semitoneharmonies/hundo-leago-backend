@@ -187,6 +187,33 @@ test('first valid offer before the timer also notifies once, with 3-hour lots an
   assert.throws(()=>x.bid(guest,code,x.player('CAN',1),2),/3 hours/)
 })
 
+test('edits must raise your own current offer without resetting the clock or losing tie priority on retries',t=>{
+  const x=setup(t)
+  const {code}=x.create(host)
+  x.join(guest,code)
+  const player=x.player('CAN')
+  x.time(first.opensAt)
+  const end=x.bid(host,code,player,10).lots[0].endsAt
+  // A different manager's first sealed bid can be lower.
+  x.bid(guest,code,player,3)
+  const snapshot=()=>x.db.prepare('SELECT data FROM tourno_rooms WHERE code=?').get(code).data
+  const before=snapshot()
+  assert.throws(()=>x.bid(host,code,player,1),{status:400,message:/only raise/})
+  assert.equal(snapshot(),before)
+  assert.throws(()=>x.bid(host,code,player,0),/whole dollars/)
+  x.time(first.opensAt+hour)
+  const raised=x.bid(host,code,player,11)
+  assert.deepEqual([raised.mine.editsLeft,raised.mine.reserved,raised.mine.available,raised.lots[0].endsAt],[9,11,89,end])
+  x.bid(guest,code,player,11)
+  x.restart()
+  const current=snapshot()
+  assert.throws(()=>x.bid(host,code,player,10),/only raise/)
+  assert.equal(snapshot(),current)
+  assert.equal(x.bid(host,code,player,11).mine.editsLeft,9)
+  x.time(end)
+  assert.equal(x.read(host,code).members.find(m=>m.id===raised.me).spent,11)
+})
+
 test('Vancouver opening has two sessions and existing waiting rooms stay closed to registration overnight',t=>{
   assert.equal(first.opensAt,Date.parse('2026-12-22T20:00:00-07:00'))
   assert.equal(first.pauseAt,Date.parse('2026-12-23T00:00:00-07:00'))
@@ -319,6 +346,8 @@ test('registered seats and bids survive scoring corrections, both replacement au
   assert.throws(()=>x.bid(host,code,x.player('NOR',1),3,20),/eligible/)
   assert.throws(()=>x.bid(host,code,can,91,20),/cap space/)
   x.bid(host,code,can,10,20)
+  assert.throws(()=>x.bid(host,code,can,9,20),/only raise/)
+  assert.equal(x.read(host,code).mine.editsLeft,4)
   for(let i=1;i<=3;i++)x.bid(host,code,can,i+10,20)
   assert.equal(x.read(host,code).mine.editsLeft,1)
   assert.throws(()=>x.post({gameId:'G21',home:null,away:null,status:'scheduled',expectedRevision:1}),/bracket changed/i)
@@ -345,6 +374,8 @@ test('registered seats and bids survive scoring corrections, both replacement au
   assert.equal(x.counts('tourno_bank_open'),4)
   assert.throws(()=>x.bid(host,code,x.player('LAT',1),3,25),/eligible/)
   x.bid(host,code,swe,6,25)
+  assert.throws(()=>x.bid(host,code,swe,1,25),/only raise/)
+  assert.equal(x.read(host,code).mine.editsLeft,1)
   x.bid(host,code,swe,7,25)
   assert.equal(x.read(host,code).mine.editsLeft,0)
   assert.throws(()=>x.bid(host,code,swe,8,25),/10 bid edits/)
