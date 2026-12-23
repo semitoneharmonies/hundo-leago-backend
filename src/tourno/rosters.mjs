@@ -1,4 +1,4 @@
-// WJC 2027, Dec 18 camp and team announcements. Keep this snapshot for existing rooms.
+// WJC 2027, Dec 18 camp and team announcements. Retain the pool ID and stable skater IDs for existing rooms.
 // Goalies are excluded. These are local roster identities, never provider IDs.
 // Cross-checked against https://www.hockey.com/world-juniors/2027/players and updates below.
 export const rosterId='wjc27-20261218'
@@ -103,11 +103,12 @@ const squads={
   },
   // https://spravy.stvr.sk/2026/11/rozdiely-boli-minimalne-rozhodovali-detaily-hokejova-dvadsiatka-pozna-nominaciu-do-zaverecnej-pripravy/
   // https://sportnet.sme.sk/spravy/hokej-slovensko-lisy-zranenie-ms-v-hokeji-do-20-rokov-2027/
+  // Dec 22 cuts: https://sportnet.sme.sk/spravy/hokej-zaverecna-nominacia-slovensko-ms-u-20-2027/
   SVK:{
     F:[
       'Ivan Berčík', 'Lucian Bernat', 'Ján Chovan', 'Tomáš Chrenko',
-      'Jakub Dubravík', 'Samuel Hybský', 'Samuel Karšay', 'Timothy Kazda',
-      'Ivan Matta', 'Samuel Murín', 'Adam Nemec', 'Maxim Šimko',
+      'Jakub Dubravík', 'Samuel Karšay', 'Timothy Kazda',
+      'Ivan Matta', 'Samuel Murín', 'Adam Nemec',
       'Andreas Straka', 'Michal Svrček', 'Tobias Tomík', 'Lukáš Tomka',
     ],
     D:[
@@ -164,5 +165,5 @@ for(let i=0;i<depth;i++){
   addRound('F',2*i+1)
   addRound('D',i)
 }
-if(roster.length!==230 || new Set(roster.map(p=>p.id)).size!==roster.length)throw new Error('Invalid Dec 18 WJC roster')
+if(roster.length!==228 || new Set(roster.map(p=>p.id)).size!==roster.length)throw new Error('Invalid WJC roster')
 Object.freeze(roster)

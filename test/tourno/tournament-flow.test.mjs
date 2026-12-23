@@ -63,6 +63,26 @@ const owner=room=>room.ranked.find(m=>m.id===room.me)
 const eligibleTeams=room=>new Set(room.players.filter(p=>room.bank.eligible.includes(p.id)).map(p=>p.team))
 const gameId=n=>'G'+String(n).padStart(2,'0')
 
+test('Dec 22 Slovakia cuts are excluded from existing rooms and scoring',t=>{
+  const x=setup(t)
+  const {code}=x.create(host)
+  x.join(guest,code)
+  const original=x.db.prepare('SELECT data FROM tourno_rooms WHERE code=?').get(code).data
+  assert.equal(JSON.parse(original).poolId,'wjc27-20261218')
+  x.restart()
+  const players=x.read(guest,code).players
+  assert.equal(players.length,228)
+  assert.equal(players.filter(p=>p.team==='SVK').length,22)
+  assert.deepEqual(players,x.feed().players)
+  x.time(first.opensAt)
+  for(const id of ['wjc27-SVK-samuel-hybsky','wjc27-SVK-maxim-simko']){
+    assert.ok(!players.some(p=>p.id===id))
+    assert.throws(()=>x.bid(guest,code,id,1),{status:400})
+  }
+  assert.equal(x.db.prepare('SELECT data FROM tourno_rooms WHERE code=?').get(code).data,original)
+  assert.equal(x.bid(guest,code,'wjc27-SVK-adam-nemec',1).lots.length,1)
+})
+
 test('authenticated registration and public discovery, operator-only scoring, no simulator, read-only views',t=>{
   const x=setup(t)
   for(const operation of [()=>x.api.event(null),()=>x.create(null),()=>x.api.reports(null),
