@@ -1,4 +1,5 @@
 import {check,countries,replaceGame,schedule} from './tournament.mjs'
+import {scorerId,validLabel} from './unmatched.mjs'
 import {roster,rosterId} from './rosters.mjs'
 
 const team=value=>typeof value==='string'&&Object.hasOwn(countries,value)
@@ -70,12 +71,26 @@ function validatedResult(input,game,revision){
       credits.push({playerId:id,goals,assists:0})
     }
   }
+  // Only the server importer can supply pending identities. Include them
+  // in the score checks without creating draftable players or awarding FP.
+  if(input.unmatched!==undefined){
+    check(Array.isArray(input.unmatched)&&input.unmatched.length>0&&
+      input.unmatched.length<=3*(home+away),'Invalid unresolved credit count.')
+    for(const [i,row] of input.unmatched.entries()){
+      check(fields(row,['team','name','role'])&&[game.home,game.away].includes(row.team)&&
+        validLabel(row.name)&&['goal','assist'].includes(row.role),'Invalid unresolved credit.')
+      const id='unmatched-'+i
+      players.push({id,team:row.team})
+      credits.push({playerId:id,goals:Number(row.role==='goal'),assists:Number(row.role==='assist')})
+    }
+  }
   const checked={}
   replaceGame(checked,[game],players,{gameId,homeScore:home,awayScore:away,status:shootoutWinner?'live':status,stats:credits},revision)
   const result={...checked[gameId],homeScore,awayScore,status}
-  result.stats=result.stats.filter(p=>!p.playerId.startsWith('goalie-')&&(p.goals||p.assists))
+  result.stats=result.stats.filter(p=>!p.playerId.startsWith('goalie-')&&!p.playerId.startsWith('unmatched-')&&(p.goals||p.assists))
   if(shootoutWinner)result.shootoutWinner=shootoutWinner
   if(input.goalieGoals)result.goalieGoals=input.goalieGoals
+  if(input.unmatched)result.unmatched=input.unmatched
   return result
 }
 
@@ -102,7 +117,7 @@ export function createFeed({db,clock=Date.now}){
   function publish(input,actorId,promoteSource=false){
     check((typeof actorId==='string'&&actorId.trim()&&actorId.length<=160)||
       (Number.isSafeInteger(actorId)&&actorId>0),'An operator identity is required.')
-    check(fields(input,reportFields),'Invalid tournament report fields.')
+    check(fields(input,actorId===scorerId?[...reportFields,'unmatched']:reportFields),'Invalid tournament report fields.')
     const {gameId,status,home,away,expectedRevision,source=''}=input
     check(typeof source==='string'&&source.length<=400&&!/[\p{Cc}\p{Cf}]/u.test(source),'Invalid report source.')
     const feed=readFeed()
@@ -119,7 +134,7 @@ export function createFeed({db,clock=Date.now}){
     Object.assign(game,{home,away,revision})
     let result=null
     if(status==='scheduled'){
-      check(input.appearances==null&&!previous&&input.homeScore==null&&input.awayScore==null&&input.shootoutWinner==null&&
+      check(input.unmatched===undefined&&input.appearances==null&&!previous&&input.homeScore==null&&input.awayScore==null&&input.shootoutWinner==null&&
         input.goalieGoals==null&&(input.stats==null||(Array.isArray(input.stats)&&input.stats.length===0)),
         'Scheduled games cannot have results.')
       if(samePair){game.revision=expectedRevision;return feed}

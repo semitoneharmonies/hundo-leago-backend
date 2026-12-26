@@ -71,13 +71,22 @@ const nor='Vatn Aas (Freimanis) – Tollefsen, Määttänen (C), Berg, Lunde, Su
 test('record only resolved, dressed skaters by team, including credited skaters missing from a line',()=>{
   const {appearances}=read({report1:cze.replace('Kucharčík','Unknown'),report2:nor})
   assert.equal(appearances.CZE.length,20)
-  assert.equal(appearances.NOR.length,19)
+  assert.equal(appearances.NOR.length,20)
+  assert.ok(appearances.NOR.includes('wjc27-NOR-benjamin-ask-haglund'))
   assert.deepEqual(appearances.CZE,[...new Set(appearances.CZE)].sort())
   assert.ok(appearances.CZE.includes('wjc27-CZE-jan-matous-kucharcik'))
   assert.ok(appearances.CZE.includes('wjc27-CZE-tomas-poletin'))
   assert.ok(appearances.NOR.includes('wjc27-NOR-mathias-wetlesen-lierhagen'))
   assert.ok(!appearances.CZE.includes('wjc27-CZE-jiri-kamas'))
   assert.ok(!appearances.NOR.includes('wjc27-NOR-casper-kjolmoen'))
+})
+test('a Norway replacement gets his own scoring credits, never the previous skater’s',()=>{
+  const result=read({report1:cze,report2:nor,score:'0:2',
+    goals:'5. Ask Haglund (Koblar), 10. Hansson (Haglund)'})
+  assert.deepEqual(result.stats.find(p=>p.playerId==='wjc27-NOR-benjamin-ask-haglund'),
+    {playerId:'wjc27-NOR-benjamin-ask-haglund',goals:1,assists:1})
+  assert.ok(!result.stats.some(p=>p.playerId==='wjc27-NOR-casper-kjolmoen'))
+  assert.throws(()=>read({score:'0:1',goals:'5. Ask Haglund (Haglund)'}))
 })
 test('require 14 distinct lineup skaters per side before adding credited players',()=>{
   const thirteen=cze.split(' – ').slice(0,4).join(' – ')

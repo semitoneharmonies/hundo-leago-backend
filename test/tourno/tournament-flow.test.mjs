@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {DatabaseSync} from 'node:sqlite'
 import {test} from 'node:test'
@@ -63,6 +64,32 @@ const owner=room=>room.ranked.find(m=>m.id===room.me)
 const eligibleTeams=room=>new Set(room.players.filter(p=>room.bank.eligible.includes(p.id)).map(p=>p.team))
 const gameId=n=>'G'+String(n).padStart(2,'0')
 
+test('a late Norway addition preserves every previous pool ID and order across restart',t=>{
+  const x=setup(t)
+  const {code}=x.create(host)
+  x.join(guest,code)
+  const originalDigest='688bf7514cf3922ff7ec7ba1a6ace81c3622a32667961401a08a9f2e16ebf03b'
+  function checkPool(){
+    const players=x.read(guest,code).players
+    const originalIds=players.slice(0,228).map(p=>p.id)
+    assert.equal(createHash('sha256').update(JSON.stringify(originalIds)).digest('hex'),originalDigest)
+    assert.equal(players.length,229)
+    assert.deepEqual(players.at(-1),{
+      id:'wjc27-NOR-benjamin-ask-haglund',name:'Benjamin Ask Haglund',team:'NOR',position:'F'
+    })
+    assert.deepEqual(players,x.feed().players)
+  }
+  checkPool()
+  x.time(first.opensAt)
+  const signed='wjc27-NOR-casper-kjolmoen'
+  x.bid(host,code,signed,5)
+  x.bid(guest,code,x.player('CZE'),6)
+  x.time(first.endsAt)
+  x.restart()
+  checkPool()
+  assert.deepEqual(owner(x.read(host,code)).roster.map(p=>p.id),[signed])
+})
+
 test('Dec 22 Slovakia cuts are excluded from existing rooms and scoring',t=>{
   const x=setup(t)
   const {code}=x.create(host)
@@ -71,7 +98,7 @@ test('Dec 22 Slovakia cuts are excluded from existing rooms and scoring',t=>{
   assert.equal(JSON.parse(original).poolId,'wjc27-20261218')
   x.restart()
   const players=x.read(guest,code).players
-  assert.equal(players.length,228)
+  assert.equal(players.length,229)
   assert.equal(players.filter(p=>p.team==='SVK').length,22)
   assert.deepEqual(players,x.feed().players)
   x.time(first.opensAt)

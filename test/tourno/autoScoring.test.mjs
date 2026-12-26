@@ -231,3 +231,144 @@ test('a late lineup records non-scorers once, protects scratches, and survives a
   assert.equal(gp()('vladimir-dravecky').points,1)
   assert.equal(gp()('petr-tomek').points,0)
 })
+
+test('an unknown forward cannot block other goals and assists or enter the auction pool',async t=>{
+  const x=setup(t),old=x.feed.readFeed().players
+  x.primary=()=>html(page('2nd period','Newcomer').replace('1:0','2:0')
+    .replace('<br />',', 9. Callup (Tomek, Dravecký)<br />'))
+  await x.run()
+  const r=x.result()
+  assert.deepEqual(r.unmatched,[{team:'CZE',name:'Newcomer',role:'assist'},
+    {team:'CZE',name:'Callup',role:'goal'}])
+  assert.equal(r.goalieGoals,undefined)
+  assert.equal(r.homeScore,2)
+  assert.ok(x.logs.some(s=>s.includes('unresolved scoring credits')))
+  assert.ok(x.calls.some(c=>c.url===official))
+  assert.deepEqual(r.stats,[{playerId:player,goals:1,assists:0},
+    {playerId:'wjc27-CZE-petr-tomek',goals:0,assists:1},{playerId:helper,goals:0,assists:1}])
+  x.restart()
+  await x.run()
+  assert.deepEqual(x.result(),r)
+  assert.deepEqual(x.feed.readFeed().players,old)
+  x.primary=()=>html(page('2nd period','Tomek').replace('1:0','2:0')
+    .replace('<br />',', 9. Novotný (Tomek, Dravecký)<br />'))
+  await x.run()
+  assert.equal(x.result().unmatched,undefined)
+  assert.equal(x.result().revision,2)
+  const board=standings([],old,schedule,x.feed.readFeed().results)
+  assert.equal(board.form.reduce((n,r)=>n+r.points,0),5.5)
+  assert.equal(board.form.find(p=>p.id==='wjc27-CZE-petr-tomek').points,2)
+  assert.equal(board.form.find(p=>p.id===player).points,1.25)
+})
+
+test('an unresolved spelling cannot erase known credits or misassign a replacement',async t=>{
+  const x=setup(t)
+  await x.run()
+  const before=x.result()
+  x.primary=()=>html(page('2nd period','Newcomer'))
+  await x.run()
+  assert.deepEqual(x.result(),before)
+  x.primary=()=>html(page().replace('1:0','1:1').replace('<br />',' – 9. Ask Haglund (Koblar)<br />'))
+  await x.run()
+  const goal=x.result().stats.find(r=>r.goals&&r.playerId.includes('-NOR-'))
+  assert.equal(goal.playerId,'wjc27-NOR-benjamin-ask-haglund')
+  assert.ok(!x.result().stats.some(r=>r.playerId.endsWith('casper-kjolmoen')))
+  assert.equal(x.result().stats.find(r=>r.playerId===helper).assists,1)
+})
+
+test('only the automated reader can defer named credits and it must still balance the score',t=>{
+  const x=setup(t)
+  const r={gameId:'G01',expectedRevision:0,home:'CZE',away:'NOR',homeScore:1,awayScore:0,status:'live',stats:[]}
+  const goal={team:'CZE',name:'Callup',role:'goal'}
+  const assist={...goal,name:'Unknown',role:'assist'}
+  assert.throws(()=>x.feed.publish({...r,unmatched:[goal]},'operator'))
+  for(const unmatched of [[],null,[goal,goal],[assist],[{...goal,team:'NOR'}],
+    [{...goal,team:'LAT'}],[{...goal,name:'<html>'}],[{...goal,playerId:player}],
+    [goal,assist,assist,assist]]){
+    assert.throws(()=>x.feed.publish({...r,unmatched},scorerId))
+  }
+  assert.equal(x.result(),undefined)
+})
+
+test('an official report with a complete goal log can repair a missing name after final',async t=>{
+  const x=setup(t)
+  x.primary=()=>html('unavailable')
+  x.secondary=()=>html(officialFinal('Unlisted Forward'))
+  await x.run()
+  assert.equal(x.result(),undefined)
+  await x.run()
+  assert.equal(x.result().status,'final')
+  assert.deepEqual(x.result().unmatched,[{team:'CZE',name:'Unlisted Forward',role:'assist'}])
+  assert.deepEqual(x.result().stats,[{playerId:player,goals:1,assists:0}])
+  x.restart()
+  x.secondary=()=>html(officialFinal('Vladimir Dravecky'))
+  await x.run(13*60*minute)
+  assert.equal(x.result().revision,1)
+  await x.run()
+  assert.equal(x.result().revision,2)
+  assert.equal(x.result().unmatched,undefined)
+  assert.equal(x.result().stats.find(s=>s.playerId===helper).assists,1)
+})
+
+test('complete coverage wins over an equally scored partial feed in either direction',async t=>{
+  const x=setup(t)
+  x.primary=()=>html(page('final','Unlisted'))
+  x.secondary=()=>html(officialFinal('Petr Tomek'))
+  await x.run()
+  await x.run()
+  assert.equal(x.meta().source,official)
+  assert.equal(x.result().unmatched,undefined)
+  const y=setup(t)
+  y.primary=()=>html(page('final'))
+  y.secondary=()=>html(officialFinal('Unlisted Forward'))
+  await y.run()
+  await y.run()
+  assert.equal(y.meta().source,scoreboard)
+  assert.equal(y.result().stats.find(s=>s.playerId===helper).assists,1)
+})
+
+test('malformed logs stay blocked in automatic mode',async t=>{
+  const x=setup(t)
+  for(const problem of [page('2nd period','Unknown, Unknown'),page('2nd period','<i>X</i>'),
+    page('2nd period','Dravecký, Unknown, Tomek'),page('2nd period','Callup').replace('1:0','3:0')]){
+    x.primary=()=>html(problem)
+    await x.run()
+    assert.equal(x.result(),undefined)
+  }
+})
+
+function twoGoalFinal(){
+  return officialFinal('Vladimir Dravecky').replace('gameScore">1','gameScore">2')+
+    '<div class="goalRow"><a href="team-rosters?teamid=170">CZE</a>'+
+    '<div class="playDetails">Goal: Petr Tomek</div><div class="playDetails">Assists: Late Callup</div>'+
+    '<div class="playDetails">09:00</div></div>'
+}
+
+test('a stale primary cannot block a newer official final with one missing helper',async t=>{
+  const x=setup(t)
+  await x.run()
+  x.secondary=()=>html(twoGoalFinal())
+  await x.run(100*minute)
+  assert.equal(x.result().status,'live')
+  await x.run()
+  assert.equal(x.result().homeScore,2)
+  assert.equal(x.result().status,'final')
+  assert.equal(x.result().stats.find(s=>s.playerId===helper).assists,1)
+  assert.equal(x.result().stats.find(s=>s.playerId==='wjc27-CZE-petr-tomek').goals,1)
+  assert.equal(x.result().unmatched[0].role,'assist')
+  assert.equal(x.meta().source,official)
+})
+
+test('a stale official final cannot roll back a newer score even if the primary disappears',async t=>{
+  const x=setup(t)
+  x.primary=()=>html(page().replace('1:0','2:0').replace('<br />',', 9. Tomek (Callup)<br />'))
+  x.secondary=()=>html(officialFinal('Vladimir Dravecky'))
+  await x.run()
+  assert.equal(x.result().homeScore,2)
+  x.primary=()=>html('unavailable')
+  await x.run(6*minute)
+  await x.run(6*minute)
+  assert.equal(x.result().status,'live')
+  assert.equal(x.result().homeScore,2)
+  assert.equal(x.result().revision,1)
+})

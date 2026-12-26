@@ -1,3 +1,5 @@
+import {fullNameMatches} from './skaterNames.mjs'
+import {deferCredit,validLabel} from './unmatched.mjs'
 import {check,countries,schedule} from './tournament.mjs'
 
 const base='https://video.hockeycanada.ca/en-ca/team-canada/men/junior/2026-27/world-championship/stats/game-summary?gameid='
@@ -37,7 +39,7 @@ function only(rows,key){
   return matches[0].html
 }
 
-function readCredits(rows,teams,players,shootout){
+function readCredits(rows,teams,players,shootout,report,allowUnmatched){
   const goalies=new Set(),stats=new Map(),seen=new Set()
   for(const table of rows.filter(r=>r.key==='goalieStats')){
     for(const row of table.html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)){
@@ -68,16 +70,20 @@ function readCredits(rows,teams,players,shootout){
     check(helpers.length<=2,'Too many assists.')
     const credited=new Set()
     for(const [index,player] of [name,...helpers].entries()){
-      let key=norm(player)
-      if(team==='CZE'&&['matouskucharcik','matousjankucharcik'].includes(key))key='janmatouskucharcik'
-      check(key&&!credited.has(key),'Duplicate or blank scoring credit.')
-      credited.add(key)
-      const matches=players.filter(p=>p.team===team&&norm(p.name)===key)
+      const key=norm(player),matches=fullNameMatches(players,team,player.trim())
+      check(validLabel(player.trim()),'Invalid Hockey Canada name.')
+      const identity=matches.length===1?matches[0].id:key
+      check(!credited.has(identity),'Duplicate or blank scoring credit.')
+      credited.add(identity)
       if(goalies.has(team+':'+key)&&matches.length===0){
         if(!index)goaliesScored[team]=(goaliesScored[team]??0)+1
         continue
       }
-      check(matches.length===1,'Unresolved Hockey Canada scorer or assist.')
+      if(matches.length!==1||goalies.has(team+':'+key)){
+        check(allowUnmatched,'Unresolved Hockey Canada scorer or assist.')
+        deferCredit(report,team,player,index>0)
+        continue
+      }
       const playerId=matches[0].id
       if(!stats.has(playerId))stats.set(playerId,{playerId,goals:0,assists:0})
       stats.get(playerId)[index?'assists':'goals']++
@@ -88,7 +94,7 @@ function readCredits(rows,teams,players,shootout){
 
 // Hockey Canada lists the visiting side first. Tourno uses the first listed
 // country as "home". Preserve any assignment already saved for a knockout game.
-export function parseHockeyCanada(html,game,players){
+export function parseHockeyCanada(html,game,players,{allowUnmatched=false}={}){
   const source=hockeyCanadaUrl(game),n=Number(game.id.slice(1)),fixture=schedule[n-1]
   check(typeof html==='string'&&html.length<=2_000_000,'Unexpected Hockey Canada response.')
   const events=[]
@@ -134,7 +140,7 @@ export function parseHockeyCanada(html,game,players){
     report.shootoutWinner=homeScore>awayScore?home:away
   }
   const teams=new Map(ids.map((id,i)=>[id,codes[i]]))
-  const {stats,goals,goaliesScored}=readCredits(rows,teams,players,shootout)
+  const {stats,goals,goaliesScored}=readCredits(rows,teams,players,shootout,report,allowUnmatched)
   for(const [team,score] of [[home,homeScore],[away,awayScore]]){
     check((goals[team]??0)===score-Number(report.shootoutWinner===team),'Goal log does not match the scoreboard.')
   }

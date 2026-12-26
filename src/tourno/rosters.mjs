@@ -165,5 +165,9 @@ for(let i=0;i<depth;i++){
   addRound('F',2*i+1)
   addRound('D',i)
 }
-if(roster.length!==228 || new Set(roster.map(p=>p.id)).size!==roster.length)throw new Error('Invalid WJC roster')
+// Late additions follow the original draft pool. Norway #26 is a separate
+// skater from Casper Kjølmoen, whose existing contracts retain their identity.
+// https://www.iihf.com/tournaments/2027/iihf-world-junior-championship-2027/teams/nor
+roster.push(Object.freeze({id:'wjc27-NOR-benjamin-ask-haglund',name:'Benjamin Ask Haglund',team:'NOR',position:'F'}))
+if(roster.length!==229 || new Set(roster.map(p=>p.id)).size!==roster.length)throw new Error('Invalid WJC roster')
 Object.freeze(roster)

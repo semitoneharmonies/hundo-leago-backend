@@ -2,10 +2,12 @@ import {setTimeout as wait} from 'node:timers/promises'
 import {scoreboardUrl,parseScoreboard} from './worldJuniors.mjs'
 import {hockeyCanadaUrl,parseHockeyCanada} from './hockeyCanada.mjs'
 import {schedule,check} from './tournament.mjs'
+import {scorerId} from './unmatched.mjs'
+export {scorerId}
 
 const minute=60_000,hour=60*minute
 const first=Date.parse(schedule[0].startsAt),end=Date.parse(schedule.at(-1).startsAt)+36*hour
-export const scorerId='tourno:wjc27:scoring'
+const automatic={allowUnmatched:true}
 
 async function readPage(url,signal,fetchPage,blocked,clock){
   const origin=new URL(url).origin
@@ -31,9 +33,30 @@ async function readPage(url,signal,fetchPage,blocked,clock){
   return Buffer.concat(chunks).toString('utf8')
 }
 
+function retainsCredits(candidate,previous){
+  if(!previous?.stats)return true
+  const next=new Map(candidate.stats.map(s=>[s.playerId,s]))
+  return previous.stats.every(s=>s.goals<=(next.get(s.playerId)?.goals??0)&&
+    s.assists<=(next.get(s.playerId)?.assists??0))
+}
+
+function preferOfficial(report,primary){
+  if(!report)return false
+  if(!primary)return true
+  if(report.status==='scheduled'||primary.status==='scheduled')return false
+  if(primary.status==='final'&&report.status!=='final')return false
+  if(report.homeScore<primary.homeScore||report.awayScore<primary.awayScore)return false
+  const newer=report.homeScore>primary.homeScore||report.awayScore>primary.awayScore
+  if(report.unmatched){
+    if(!retainsCredits(report,primary))return false
+    if(!newer&&(!primary.unmatched||report.unmatched.length>=primary.unmatched.length))return false
+  }
+  return newer||report.status==='final'||Boolean(primary.unmatched)
+}
+
 function signature(r){
   return JSON.stringify([r.home,r.away,r.status,r.homeScore,r.awayScore,r.shootoutWinner,
-    r.goalieGoals?.home??0,r.goalieGoals?.away??0,r.appearances?.[r.home],r.appearances?.[r.away],
+    r.unmatched,r.goalieGoals?.home??0,r.goalieGoals?.away??0,r.appearances?.[r.home],r.appearances?.[r.away],
     r.stats?.map(p=>[p.playerId,p.goals,p.assists]).sort(([a],[b])=>a.localeCompare(b))])
 }
 
@@ -78,7 +101,7 @@ export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchP
         const meta=game.revision?latest(id):null
         if((old||!game.home&&game.revision)&&meta?.actorId!==scorerId)continue
         const final=old?.status==='final'
-        if(final&&now-meta.at>12*hour)continue
+        if(final&&!old.unmatched&&now-meta.at>12*hour)continue
         c.due=now+(early?15*minute:final?20*minute:now-start>6*hour?15*minute:90000)
         const warn=detail=>{
           if(c.warned===detail&&c.warnAt>now)return
@@ -89,18 +112,18 @@ export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchP
         try{
           let candidate
           const official=hockeyCanadaUrl(game)
-          const confirmed=final&&meta.source===official
+          const confirmed=final&&!old.unmatched&&meta.source===official
           if(!confirmed){
             try{
               const html=await page(scoreboardUrl(game))
               if(html){
-                try{candidate=parseScoreboard(html,game,players)}
+                try{candidate=parseScoreboard(html,game,players,automatic)}
                 catch(error){
                   // After midnight CET a previous day can lose the late games.
                   const date=new Date(start+3600000).toISOString().slice(0,10)
                   if(date===game.date||error.message!=='Missing or ambiguous WJC fixture.')throw error
                   const late=await page(scoreboardUrl({...game,date}))
-                  if(late)candidate=parseScoreboard(late,game,players)
+                  if(late)candidate=parseScoreboard(late,game,players,automatic)
                 }
               }
             }catch(error){if(!early)warn('scoreboard '+error.message)}
@@ -108,13 +131,14 @@ export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchP
           if(stop.signal.aborted)return
           // Some Hockey Canada summaries supply only a score. Require the
           // entire goal log. A complete official final supersedes live credits.
-          if(confirmed||!candidate||candidate.status==='final'||game.home==='CAN'||game.away==='CAN'){
+          const lateLive=candidate?.status==='live'&&now-start>=90*minute
+          if(confirmed||!candidate||candidate.unmatched||lateLive||candidate.status==='final'||game.home==='CAN'||game.away==='CAN'){
             if(!(c.officialDue>now)||confirmed){
               c.officialDue=now+5*minute
               try{
                 const html=await page(official)
-                const report=html&&parseHockeyCanada(html,game,players)
-                if(report&&(report.status==='final'||!candidate)){
+                const report=html&&parseHockeyCanada(html,game,players,automatic)
+                if(preferOfficial(report,candidate)){
                   if(candidate?.appearances)report.appearances=candidate.appearances
                   candidate=report
                 }
@@ -127,6 +151,11 @@ export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchP
             if(!early&&!final&&now-start>15*minute)warn('no complete report')
             continue
           }
+          if(candidate.unmatched){
+            warn('unresolved scoring credits: '+candidate.unmatched.map(x=>x.team+' '+x.name).join(', ').slice(0,150))
+            // A changed spelling must never erase previously attributed points.
+            if(!retainsCredits(candidate,old))continue
+          }
           if(old){
             if(final&&candidate.status!=='final')continue
             if(final&&(candidate.homeScore!==old.homeScore||candidate.awayScore!==old.awayScore||
@@ -134,13 +163,13 @@ export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchP
               warn('changed final score requires review')
               continue
             }
-            if(candidate.status==='live'&&(candidate.homeScore<old.homeScore||candidate.awayScore<old.awayScore)){
+            if(candidate.homeScore<old.homeScore||candidate.awayScore<old.awayScore){
               warn('live score decreased')
               continue
             }
           }
           if(old?.appearances)candidate.appearances={...old.appearances,...candidate.appearances}
-          const promote=final&&!confirmed&&candidate.source===official
+          const promote=final&&!confirmed&&!candidate.unmatched&&candidate.source===official
           const key=signature(candidate)
           if(old&&!promote&&signature({...old,home:game.home,away:game.away})===key){
             delete c.pending

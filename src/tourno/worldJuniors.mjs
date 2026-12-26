@@ -1,3 +1,5 @@
+import {candidates,normalize} from './skaterNames.mjs'
+import {deferCredit,validLabel} from './unmatched.mjs'
 import {check,countries} from './tournament.mjs'
 
 // Use the public WJC daily scoreboard. One page covers simultaneous games.
@@ -21,24 +23,8 @@ function matchesFixture(row,game){
 const names=new Map(Object.entries(countries).map(([id,name])=>[name,id]))
 names.set('Czech Republic','CZE')
 names.set('USA','USA')
-const normalize=s=>s.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
-  .replaceAll('ø','o').replaceAll('ł','l').replaceAll('ß','ss').replace(/[^a-z]/g,'')
 const text=s=>s.replace(/&nbsp;|&#160;/gi,' ').replace(/&ndash;|&#8211;/gi,'–')
   .replace(/&#(\d{1,6});/g,(_,n)=>String.fromCodePoint(Number(n))).replace(/\s+/g,' ').trim()
-
-// Never give points to a guessed identity. Allow the scoreboard's abbreviated
-// first names and compound surnames only when the match is unique on that side.
-function candidates(pool,team,label){
-  const parts=label.trim().split(/\s+/)
-  const initial=/^\p{L}\.$/u.test(parts[0])?normalize(parts.shift()):null
-  const key=normalize(parts.join(' '))
-  if(!key)return []
-  return pool.filter(p=>{
-    if(p.team!==team||initial&&!normalize(p.name).startsWith(initial))return false
-    const tokens=p.name.split(' ')
-    return tokens.some((_,i)=>normalize(tokens.slice(i).join(' '))===key)
-  })
-}
 
 function lineup(line,team,players){
   // The first group is the starting goalie and backup. Never treat the
@@ -58,7 +44,7 @@ function lineup(line,team,players){
   return {goalies,dressed:skaters.size>=14?skaters:null}
 }
 
-function scoring(line,teams,scores,players,report,lineups){
+function scoring(line,teams,scores,players,report,lineups,allowUnmatched){
   const rows=new Map(),appearances={}
   function add(playerId,key){
     if(!rows.has(playerId))rows.set(playerId,{playerId,goals:0,assists:0})
@@ -78,17 +64,22 @@ function scoring(line,teams,scores,players,report,lineups){
       const m=/^(\d{1,3})\. ([\p{L}\p{M} .'’\-]{1,75}?)(?: \(([^()]{1,165})\))?$/u.exec(entry)
       check(m&&Number(m[1])>0,'Invalid WJC goal.')
       const labels=[m[2],...(m[3]?.split(/,\s*/)??[])]
-      const ids=labels.map(label=>{
+      const seen=new Set()
+      check(labels.length<=3,'Invalid WJC helpers.')
+      labels.forEach((label,i)=>{
+        check(validLabel(label.trim()),'Invalid scoring name.')
         const hits=candidates(players,team,label)
         const goalie=goalies.has(normalize(label))
-        check(hits.length===(goalie?0:1),'Check WJC skater '+team+' '+label.slice(0,55))
-        return goalie?null:hits[0].id
-      })
-      check(ids.length<=3&&new Set(ids).size===ids.length,'Invalid WJC helpers.')
-      ids.forEach((id,i)=>{
+        const id=!goalie&&hits.length===1?hits[0].id:null
+        const key=id??normalize(label)
+        check(!seen.has(key),'Invalid WJC helpers.')
+        seen.add(key)
         if(id){
           add(id,i?'assists':'goals')
           dressed?.add(id)
+        }else if(!goalie||hits.length){
+          check(allowUnmatched,'Check WJC skater '+team+' '+label.slice(0,55))
+          deferCredit(report,team,label,i>0)
         }else if(!i){
           report.goalieGoals??={home:0,away:0}
           report.goalieGoals[team===report.home?'home':'away']++
@@ -101,7 +92,7 @@ function scoring(line,teams,scores,players,report,lineups){
   return [...rows.values()].sort((a,b)=>a.playerId.localeCompare(b.playerId))
 }
 
-export function parseScoreboard(html,game,players){
+export function parseScoreboard(html,game,players,{allowUnmatched=false}={}){
   check(/<title>Eurolivescores\.com \| World Junior Championship<\/title>/i.test(html),'Unexpected WJC page.')
   const items=html.split(/<div class="zapasyPolozka hockey\b/).slice(1)
     .filter(row=>matchesFixture(row,game))
@@ -133,7 +124,7 @@ export function parseScoreboard(html,game,players){
   }
   const line=field('#scorersCards')
   const lineups=teams.map((team,i)=>lineup(field('report'+(i+1),true),team,players))
-  const stats=scoring(line,teams,scores,players,report,lineups)
+  const stats=scoring(line,teams,scores,players,report,lineups,allowUnmatched)
   return {...report,status:final?'final':'live',homeScore:scores[teams.indexOf(home)],
     awayScore:scores[teams.indexOf(away)],stats}
 }
