@@ -3,6 +3,7 @@ import {createRoomService} from './rooms.mjs'
 import {countries,puckDrop} from './tournament.mjs'
 import {poolCounts} from './rules.mjs'
 import {createFeed} from './feed.mjs'
+import {createAutoScoring,scorerId} from './autoScoring.mjs'
 import {auctionPaused,auctionSchedule} from './rules.mjs'
 import {verifyBankHistory} from './bank.mjs'
 
@@ -26,7 +27,7 @@ function validate(input){
 
 // All room and inbox writes share the same transaction. Room projections expose
 // opaque, per-room seat IDs only. Neither appearance nor login credentials are copied.
-export function createTournoAccounts({database:db,daily,notificationWriter,clock}){
+export function createTournoAccounts({database:db,daily,notificationWriter,clock,scoreFetch}){
   const nameFor=db.prepare('SELECT display_name AS name FROM users WHERE id=?')
   const join=db.prepare('INSERT INTO tourno_seats(user_id,code,joined_at_ms) VALUES (?,?,?)')
   const seat=db.prepare('SELECT 1 FROM tourno_seats WHERE user_id=? AND code=?')
@@ -139,13 +140,36 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
       }
     })
   }
+  function publishReport(input,actorId,promoteSource=false){
+    return transaction(()=>{
+      const next=feed.publish(input,actorId,promoteSource)
+      const complete=next.games.every(g=>next.results[g.id]?.status==='final')
+      for(const row of roomsByCode.all()){
+        const room=JSON.parse(row.data)
+        // Never accept a corrected bracket that strands existing bids.
+        verifyBankHistory(room,next)
+        if(!complete||room.alerts?.complete)continue
+        const result=service.view(row.code,{id:room.members[0].accountId})
+        if(result.phase==='void')continue
+        accounts.record({room,result,action:'complete',now:clock()})
+        update.run(JSON.stringify(room),room.code)
+      }
+      return {feed:next}
+    })
+  }
+  const latest=db.prepare(`SELECT json_extract(data,'$.actorId') actorId,
+    json_extract(data,'$.source') source, recorded_at_ms AS at FROM tourno_reports
+    WHERE game_id=? ORDER BY revision DESC LIMIT 1`)
+  const scoring=createAutoScoring({clock,readFeed:feed.readFeed,fetchPage:scoreFetch,
+    latest:id=>latest.get(id),publish:(input,promote)=>publishReport(input,scorerId,promote)})
   const timer=setInterval(()=>{
     try{tick()}catch{console.error('Tourno auction alert delayed. Retrying on next tick.')}
   },30000)
   timer.unref()
   return {
     tick,
-    close(){clearInterval(timer)},
+    startScoring:scoring.start,
+    close(){clearInterval(timer);scoring.close()},
     reports(actor){
       admin(actor)
       return {feed:feed.readFeed()}
@@ -153,21 +177,7 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
     publish(actor,input){
       admin(actor)
       try{
-        return transaction(()=>{
-          const next=feed.publish(input,actor.id)
-          const complete=next.games.every(g=>next.results[g.id]?.status==='final')
-          for(const row of roomsByCode.all()){
-            const room=JSON.parse(row.data)
-            // Never accept a corrected bracket that strands existing bids.
-            verifyBankHistory(room,next)
-            if(!complete||room.alerts?.complete)continue
-            const result=service.view(row.code,{id:room.members[0].accountId})
-            if(result.phase==='void')continue
-            accounts.record({room,result,action:'complete',now:clock()})
-            update.run(JSON.stringify(room),room.code)
-          }
-          return {feed:next}
-        })
+        return publishReport(input,actor.id)
       }catch(error){
         if(error.constructor!==Error||error.code)throw error
         reject(400,'REPORT_REJECTED',error.message)

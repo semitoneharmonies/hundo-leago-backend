@@ -3940,6 +3940,9 @@ function createTargetRuntime({
     authorizationService: socketAuthorization,
   });
   daily.start();
+  if (dailyBackgroundEnabled && leagueWriteMode === "open" && securityFoundations.config.appEnv === "production") {
+    tourno.startScoring();
+  }
   return Object.freeze({
     app,
     daily,

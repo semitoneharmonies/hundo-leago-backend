@@ -70,6 +70,7 @@ export function standings(members, players, games, results, rules=defaultRules()
     done.add(relegation.away)
   }
   const credits=new Map(players.map(p=>[p.id,[]]))
+  const appearances=new Map(players.map(p=>[p.id,{gp:0,gpIncomplete:false}]))
   let finals=0, provisional=0
   for(const [index,game] of games.entries()){
     const result=results[game.id]
@@ -80,6 +81,14 @@ export function standings(members, players, games, results, rules=defaultRules()
       if(game.stage==='Quarterfinal')done.add(result.homeScore>result.awayScore?game.away:game.home)
     }else provisional++
     if(game.stage==='Relegation')continue
+    const played=new Set(Object.values(result.appearances??{}).flat())
+    for(const row of result.stats)if(row.goals||row.assists)played.add(row.playerId)
+    for(const {id,team} of players){
+      if(team!==game.home&&team!==game.away)continue
+      const totals=appearances.get(id)
+      if(played.has(id))totals.gp++
+      else if(!result.appearances?.[team])totals.gpIncomplete=true
+    }
     const multiplier=['Quarterfinal','Semifinal'].includes(game.stage)?rules.playoffMultiplier:
       ['Bronze','Gold'].includes(game.stage)?rules.medalMultiplier:1
     for(const {playerId,goals,assists} of result.stats){
@@ -103,7 +112,7 @@ export function standings(members, players, games, results, rules=defaultRules()
   }
   const form=players.map(({id})=>{
     const {goals,assists,hundredths}=totals(id,0)
-    return {id,goals,assists,points:hundredths/100}
+    return {id,goals,assists,points:hundredths/100,...appearances.get(id)}
   })
   const ranked=members.filter(m=>m.roster.length).map(m=>{
     let teamTotal=0

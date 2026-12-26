@@ -6,7 +6,7 @@ const count=value=>Number.isSafeInteger(value)&&value>=0&&value<=99
 const fields=(value,keys)=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&
   Object.keys(value).every(k=>keys.includes(k))
 const reportFields=['gameId','expectedRevision','home','away','status','homeScore','awayScore',
-  'stats','shootoutWinner','goalieGoals','source']
+  'stats','shootoutWinner','goalieGoals','source','appearances']
 
 function checkBracket({games,results}){
   const played=new Set()
@@ -99,7 +99,7 @@ export function createFeed({db,clock=Date.now}){
     return feed
   }
 
-  function publish(input,actorId){
+  function publish(input,actorId,promoteSource=false){
     check((typeof actorId==='string'&&actorId.trim()&&actorId.length<=160)||
       (Number.isSafeInteger(actorId)&&actorId>0),'An operator identity is required.')
     check(fields(input,reportFields),'Invalid tournament report fields.')
@@ -119,7 +119,7 @@ export function createFeed({db,clock=Date.now}){
     Object.assign(game,{home,away,revision})
     let result=null
     if(status==='scheduled'){
-      check(!previous&&input.homeScore==null&&input.awayScore==null&&input.shootoutWinner==null&&
+      check(input.appearances==null&&!previous&&input.homeScore==null&&input.awayScore==null&&input.shootoutWinner==null&&
         input.goalieGoals==null&&(input.stats==null||(Array.isArray(input.stats)&&input.stats.length===0)),
         'Scheduled games cannot have results.')
       if(samePair){game.revision=expectedRevision;return feed}
@@ -127,7 +127,19 @@ export function createFeed({db,clock=Date.now}){
       check(now>=Date.parse(game.startsAt),'Cannot record results before the scheduled start.')
       check(previous?.status!=='final'||status==='final','A confirmed game cannot return to live status.')
       result=validatedResult(input,game,revision)
-      if(previous&&JSON.stringify({...previous,revision})===JSON.stringify(result)){
+      // A scoring-only correction (including the manual desk) does not erase
+      // a lineup. Never interpret a whole national roster as having played.
+      if(input.appearances!=null){
+        check(fields(input.appearances,[home,away]),'Unknown lineup team.')
+        for(const [country,ids] of Object.entries(input.appearances)){
+          check(Array.isArray(ids)&&ids.length<=25&&new Set(ids).size===ids.length&&
+            ids.every(id=>roster.some(p=>p.team===country&&p.id===id)),'Invalid game lineup.')
+        }
+      }
+      if(previous?.appearances||input.appearances){
+        result.appearances={...previous?.appearances,...input.appearances}
+      }
+      if(previous&&!promoteSource&&JSON.stringify({...previous,revision})===JSON.stringify(result)){
         game.revision=expectedRevision
         return feed
       }
