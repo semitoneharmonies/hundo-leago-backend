@@ -1,6 +1,5 @@
 const { isCorrectionSource } = require("../../../domain/matchups/resultCorrectionSourcePolicy");
-const { WINDOWS } = require("../../../domain/matchups/amigoPlayoffs");
-const { readAmigoRetiredWeek } = require("./readAmigoRetiredWeek");
+const { readPlayoffSchedule } = require("./readAmigoRetiredWeek");
 const {
   REPOSITORY_ERROR_CODES,
   mapRepositoryError,
@@ -463,15 +462,15 @@ function createSqliteMatchupStandingsRepository({ database } = {}) {
       }
       const allWeeks = weekStatement.all(scope);
       const allGames = matchupStatement.all(scope);
-      const retired = readAmigoRetiredWeek(database, scope.leagueId, scope.seasonId);
-      const excluded = new Set(retired ? allWeeks.filter(w =>
-        WINDOWS.some(round => round.weekKey === w.week_key) || w.id === retired
+      const playoffs = readPlayoffSchedule(database, scope.leagueId, scope.seasonId);
+      const excluded = new Set(playoffs ? allWeeks.filter(w =>
+        playoffs.windows.some(round => round.weekKey === w.week_key) || w.id === playoffs.retiredWeekId
       ).map(w => w.id) : []);
       const regular = row => !excluded.has(row.matchup_week_id);
-      const weeks = retired ? allWeeks.filter(w => !excluded.has(w.id)) : allWeeks;
-      const matchups = retired ? allGames.filter(regular) : allGames;
+      const weeks = playoffs ? allWeeks.filter(w => !excluded.has(w.id)) : allWeeks;
+      const matchups = playoffs ? allGames.filter(regular) : allGames;
       const allByes = byeStatement.all(scope);
-      const byes = retired ? allByes.filter(regular) : allByes;
+      const byes = playoffs ? allByes.filter(regular) : allByes;
       const schedule = validateSchedule({
         scope,
         weeks,
@@ -483,8 +482,8 @@ function createSqliteMatchupStandingsRepository({ database } = {}) {
         matchups: allGames,
         scope,
       });
-      const regularIds = retired && new Set(matchups.map(game => game.id));
-      const resultSelection = retired ? {
+      const regularIds = playoffs && new Set(matchups.map(game => game.id));
+      const resultSelection = playoffs ? {
         officialMatchupIds: allResults.officialMatchupIds,
         officialResults: allResults.officialResults.filter(row => regularIds.has(row.matchup_id)),
       } : allResults;
@@ -525,7 +524,7 @@ function createSqliteMatchupStandingsRepository({ database } = {}) {
         results: freezeRows(
           resultSelection.officialResults
         ),
-        ...(retired ? {
+        ...(playoffs ? {
           playoffResults: freezeRows(allResults.officialResults.filter(row => !regularIds.has(row.matchup_id))),
         } : {}),
       });

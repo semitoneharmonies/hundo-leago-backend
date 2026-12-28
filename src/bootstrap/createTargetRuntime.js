@@ -2024,8 +2024,10 @@ function createTargetRepositories({
     lateLockCoordinator:
       createSqliteLateLockCoordinatorRepository({ database, executionScope: { leagueIds: matchupProcessingLeagueIds, nhlSeasonKey: currentNhlStatisticsSeason } }),
     matchupJobs,
-    amigoPlayoffs: require("../infrastructure/persistence/sqlite/SqliteAmigoPlayoffRepository")
-      .createSqliteAmigoPlayoffRepository({database, matchupJobs, leagueOutboxWriter, leagueIds:matchupProcessingLeagueIds, nhlSeasonKey:currentNhlStatisticsSeason}),
+    leaguePlayoffs: require("../domain/matchups/amigoPlayoffs").PLAYOFF_RULES.map(rules =>
+      require("../infrastructure/persistence/sqlite/SqliteAmigoPlayoffRepository")
+        .createSqliteAmigoPlayoffRepository({database, matchupJobs, leagueOutboxWriter, rules,
+          leagueIds:matchupProcessingLeagueIds, nhlSeasonKey:currentNhlStatisticsSeason})),
     matchupLocks: createSqliteMatchupLockRepository({
       database,
       enforceCapLegality: true,
@@ -2855,13 +2857,13 @@ function createTargetServices({
     standingsService: matchupStandings,
     createId: () => secureRandom.id(),
   });
-  const amigoPlayoffs = require("../application/services/matchups/createAmigoPlayoffService").createAmigoPlayoffService({
-    repository:repositories.amigoPlayoffs, calendar:repositories.leagueCalendar, standings:matchupStandings, scoring:matchupScoring,
+  const leaguePlayoffs = require("../application/services/matchups/createAmigoPlayoffService").createLeaguePlayoffService({
+    repositories:repositories.leaguePlayoffs, calendar:repositories.leagueCalendar, standings:matchupStandings, scoring:matchupScoring,
     standingsRepo:repositories.matchupStandings, read:repositories.matchupRead, clock, leagueAuthorization,
     enabled:matchupProcessingEnabled,
   });
   const matchup = createMatchupIntegrationService({
-    amigoPlayoffs,
+    amigoPlayoffs:leaguePlayoffs,
     liveDisplayService,
     leagueAuthorization,
     readRepository: repositories.matchupRead,
@@ -2890,7 +2892,7 @@ function createTargetServices({
     provider: statisticsProviderName,
   });
   const matchupOccurrenceJob = createRunMatchupOccurrencesJob({
-    advancePlayoffs: amigoPlayoffs.tick,
+    advancePlayoffs: leaguePlayoffs.tick,
     repository: repositories.matchupJobs,
     executionGuard:
       repositories.matchupOccurrenceRunnerExecutionGuard,

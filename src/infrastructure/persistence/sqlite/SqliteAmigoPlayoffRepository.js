@@ -1,17 +1,19 @@
 "use strict";
 
 const { randomUUID } = require("node:crypto");
-const { LEAGUE, SEASON, ZONE, QUALIFIERS, REGULAR_WEEKS, START, END, ORIGINAL_START, ORIGINAL_END,
-  WINDOWS, ensure } = require("../../../domain/matchups/amigoPlayoffs");
+const { AMIGO, PLAYOFF_RULES, ZONE, ensure } = require("../../../domain/matchups/amigoPlayoffs");
 const { buildMatchupOccurrenceKey } = require("../../../domain/matchups/matchupJobPolicy");
 const { occurrenceSpecifications } = require("../../../application/services/matchups/createMatchupScheduleService");
 const { digest } = require("../../../domain/leagues/leagueCommunicationPolicy");
 const calendar = require("../../../domain/leagues/leagueCalendarPolicy");
 const { resolveSqliteLeagueOutboxWriter } = require("./SqliteLeagueOutboxWriter");
-const { readAmigoRetiredWeek } = require("./readAmigoRetiredWeek");
+const { readPlayoffSchedule } = require("./readAmigoRetiredWeek");
 const { createSocketEventMetadata, createEmptySocketRelated } = require("../../../domain/leagues/socketInvalidation");
 
-function createSqliteAmigoPlayoffRepository({ database: db, matchupJobs, leagueOutboxWriter, leagueIds, nhlSeasonKey }) {
+function createSqliteAmigoPlayoffRepository({ database: db, matchupJobs, leagueOutboxWriter, leagueIds, nhlSeasonKey, rules = AMIGO }) {
+  ensure(PLAYOFF_RULES.includes(rules), "MISSING");
+  const { LEAGUE, SEASON, TEAMS, QUALIFIERS, REGULAR_WEEKS, START, END, ORIGINAL_START, ORIGINAL_END,
+    WINDOWS, RETIRE_LAST_WEEK } = rules;
   const allowed = (!leagueIds || leagueIds.includes(LEAGUE)) && nhlSeasonKey === "20262027";
   const outbox = resolveSqliteLeagueOutboxWriter({database:db, leagueOutboxWriter});
   const one = (sql, ...args) => db.prepare(sql).get(LEAGUE, SEASON, ...args);
@@ -41,10 +43,22 @@ function createSqliteAmigoPlayoffRepository({ database: db, matchupJobs, leagueO
     const gen = generation();
     ensure(allowed && gen && s.season?.id === SEASON && !s.playoffsConfigured && now < START &&
       s.season.fantasy_playoffs_start_at_ms === ORIGINAL_START && s.season.fantasy_playoffs_end_at_ms === ORIGINAL_END &&
-      s.weeks.length === 22 && s.weeks.every((w,i) => w.sequence === i+1 && w.week_key === "regular-" + String(i+1).padStart(2,"0")) &&
+      s.weeks.length === REGULAR_WEEKS + Number(RETIRE_LAST_WEEK) && s.weeks.every((w,i) => w.sequence === i+1 && w.week_key === "regular-" + String(i+1).padStart(2,"0")) &&
       s.weeks[REGULAR_WEEKS-1].ends_at_ms === START && s.weeks[REGULAR_WEEKS-1].rolls_over_at_ms === START);
     const roster = teams();
-    ensure(roster.length === 12);
+    ensure(roster.length === TEAMS);
+    if (!RETIRE_LAST_WEEK) {
+      // The four-team bracket follows the complete schedule. No bye or
+      // cancelled fixture can silently reduce the qualifying workload.
+      const fixtures = rows("SELECT matchup_week_id,home_team_id,away_team_id,status FROM matchups WHERE league_id=? AND season_id=?");
+      ensure(fixtures.length === REGULAR_WEEKS * TEAMS / 2);
+      for (const week of s.weeks) {
+        const weekGames = fixtures.filter(g=>g.matchup_week_id === week.id);
+        const participants = new Set(weekGames.flatMap(g=>[g.home_team_id,g.away_team_id]));
+        ensure(week.status !== "cancelled" && weekGames.length === TEAMS/2 &&
+          weekGames.every(g=>g.status !== "cancelled") && roster.every(t=>participants.has(t.id)));
+      }
+    }
     const retired = s.weeks[REGULAR_WEEKS];
     let jobs = [], games = [];
     if (retired) {
@@ -67,8 +81,9 @@ function createSqliteAmigoPlayoffRepository({ database: db, matchupJobs, leagueO
     const schedule = {...s, weeks:s.weeks.slice(0,REGULAR_WEEKS)};
     const plan = calendar.plan(schedule, {
       calendar:{...before.calendar, fantasyPlayoffsStartAtMs:START, fantasyPlayoffsEndAtMs:END},
-      weeks:[], reason:"Amigo Leago playoffs · top " + QUALIFIERS + " qualify after Week " + REGULAR_WEEKS +
-        ". Reseed after each round. Exclude April 5–10 from scoring."
+      weeks:[], reason:rules.NAME + " playoffs · top " + QUALIFIERS + " qualify after Week " + REGULAR_WEEKS +
+        (RETIRE_LAST_WEEK ? ". Reseed after each round." : ". Semifinals 1 vs 4 and 2 vs 3, then a two-week final.") +
+        " Exclude April 5–10 from scoring."
     },now);
     plan.before = before;
     const hash = digest({actorId, s, gen, roster, games, plan, windows:WINDOWS});
@@ -124,11 +139,12 @@ function createSqliteAmigoPlayoffRepository({ database: db, matchupJobs, leagueO
   }
   function canProcess(config) {
     const season = one("SELECT fantasy_playoffs_start_at_ms AS start, fantasy_playoffs_end_at_ms AS end FROM seasons WHERE league_id=? AND id=?");
+    const bracket = readPlayoffSchedule(db,LEAGUE,SEASON);
     return allowed && season?.start === START && season.end === END && config.qualifiers === QUALIFIERS &&
-      config.start === START && config.end === END && !!config.retiredWeekId &&
-      readAmigoRetiredWeek(db,LEAGUE,SEASON) === config.retiredWeekId && digest(generation() || null) === digest(config.gen);
+      config.start === START && config.end === END && bracket !== null &&
+      bracket.retiredWeekId === config.retiredWeekId && digest(generation() || null) === digest(config.gen);
   }
-  return { allowed, configured, operation, teams, review, activate, schedule, finish, canProcess,
+  return { rules, allowed, configured, operation, teams, review, activate, schedule, finish, canProcess,
     transaction:fn=>db.transaction(fn).immediate() };
 }
 module.exports = { createSqliteAmigoPlayoffRepository };

@@ -1,5 +1,5 @@
 const {createSqliteLeagueLifecycleTransitionRepository}=require('./SqliteLeagueLifecycleTransitionRepository');
-const {readAmigoRetiredWeek}=require('./readAmigoRetiredWeek');
+const {readPlayoffSchedule}=require('./readAmigoRetiredWeek');
 function createSqliteSeasonRolloverPreviewRepository({database}){
  const lifecycle=createSqliteLeagueLifecycleTransitionRepository({database});
  const seasonSql='SELECT id,label,status,nhl_season_key AS nhlSeasonKey,regular_season_starts_at_ms AS startsAtMs,regular_season_ends_at_ms AS endsAtMs,fantasy_playoffs_start_at_ms AS playoffsStartAtMs,fantasy_playoffs_end_at_ms AS playoffsEndAtMs,free_agent_draft_completed_at_ms AS fadCompletedAtMs FROM seasons';
@@ -12,14 +12,15 @@ function createSqliteSeasonRolloverPreviewRepository({database}){
   if(!source)issues.push('CURRENT_SEASON_MISSING');
   if(!target)issues.push(targets.length>1?'NEXT_SEASON_AMBIGUOUS':'NEXT_SEASON_MISSING');
   if(league.status==='frozen')issues.push('LEAGUE_PAUSED');
-  const retired=source?readAmigoRetiredWeek(database,leagueId,source.id):null;
+  const playoffs=source?readPlayoffSchedule(database,leagueId,source.id):null;
+  const retired=playoffs?.retiredWeekId??null;
   const archived=source?database.prepare(`SELECT (SELECT count(*) FROM matchup_weeks WHERE league_id=@leagueId AND season_id=@seasonId AND id IS NOT @retired) AS weeks,
    (SELECT count(*) FROM matchup_weeks WHERE league_id=@leagueId AND season_id=@seasonId AND id IS NOT @retired AND status<>'final') AS unfinishedWeeks,
    (SELECT count(*) FROM matchup_results WHERE league_id=@leagueId AND season_id=@seasonId AND status IN ('official','corrected')) AS results,
    (SELECT count(*) FROM standings_snapshot_finalizations WHERE league_id=@leagueId AND season_id=@seasonId) AS finalizedStandings`).get({leagueId,seasonId:source.id,retired}):{weeks:0,unfinishedWeeks:0,results:0,finalizedStandings:0};
   if(source&&!source.fadCompletedAtMs)issues.push('SOURCE_DRAFT_UNFINISHED');
   // Between rounds a new week may not have been seeded yet.
-  const awaitingChampion=retired&&!database.prepare("SELECT 1 FROM matchup_operations WHERE league_id=? AND season_id=? AND operation_type='playoff_champion' AND status='succeeded'").get(leagueId,source.id);
+  const awaitingChampion=playoffs&&!database.prepare("SELECT 1 FROM matchup_operations WHERE league_id=? AND season_id=? AND operation_type='playoff_champion' AND status='succeeded'").get(leagueId,source.id);
   if(source&&(!archived.weeks||archived.unfinishedWeeks||!archived.finalizedStandings||awaitingChampion))issues.push('SOURCE_COMPETITION_UNFINISHED');
   const openAuctions=database.prepare("SELECT count(*) AS n FROM auctions WHERE league_id=? AND status IN ('open','resolving')").get(leagueId).n;
   if(openAuctions)issues.push('AUCTIONS_UNFINISHED');

@@ -1,11 +1,13 @@
 "use strict";
 
 const { digest, clientKey } = require("../../../domain/leagues/leagueCommunicationPolicy");
-const { LEAGUE, SEASON, QUALIFIERS, REGULAR_WEEKS, START, END, WINDOWS, inScope,
+const { AMIGO, getPlayoffRules,
   ensure, openingSeeds, pairings, advance } = require("../../../domain/matchups/amigoPlayoffs");
-const scope = { leagueId:LEAGUE, seasonId:SEASON };
 
 function createAmigoPlayoffService({ repository: repo, calendar, standings, standingsRepo, read, scoring, clock, leagueAuthorization, enabled }) {
+  const { LEAGUE, SEASON, QUALIFIERS, TEAMS, REGULAR_WEEKS, START, END, WINDOWS, FIELD } = repo.rules || AMIGO;
+  const scope = { leagueId:LEAGUE, seasonId:SEASON };
+  const inScope = input => input.leagueId === LEAGUE && input.seasonId === SEASON;
   function loadGoals(game, weekId, now, versionId, recorded, evidence) {
     const input = {...scope,weekId,matchupId:game.id};
     const result = read.readMatchup(input)?.result;
@@ -77,7 +79,7 @@ function createAmigoPlayoffService({ repository: repo, calendar, standings, stan
     if (now < START) return {state};
     if (!repo.canProcess(config)) return blocked();
     if (table.resultSetStatus !== "complete" || table.expectedWeekCount !== REGULAR_WEEKS ||
-        table.expectedMatchupCount !== 6*REGULAR_WEEKS || !table.resultSetHash || table.rows.length !== 12 ||
+        table.expectedMatchupCount !== TEAMS/2*REGULAR_WEEKS || !table.resultSetHash || table.rows.length !== TEAMS ||
         table.rows.some(row=>row.gamesPlayed !== REGULAR_WEEKS)) {
       state.status = "awaiting_results";
       return {state};
@@ -86,11 +88,11 @@ function createAmigoPlayoffService({ repository: repo, calendar, standings, stan
     if (table.rows.slice(1,QUALIFIERS+1).some((row,i)=>row.rank === table.rows[i].rank)) return blocked();
     const teams = new Map(repo.teams().map(t=>[t.id,t]));
     const seeds = table.rows.slice(0,QUALIFIERS).map(row=>teams.get(row.teamId));
-    if (teams.size !== 12 || seeds.some(t=>!t)) return blocked();
+    if (teams.size !== TEAMS || seeds.some(t=>!t)) return blocked();
     state.seeds = seeds;
     const results = new Map((standingsRepo.readContext(scope).playoffResults || []).map(r=>[r.matchup_id,r]));
     const priorVersions = [];
-    let survivors = openingSeeds();
+    let survivors = openingSeeds(QUALIFIERS);
     let firstLeg = null;
     const goalEvidence = {};
     for (const [index,w] of state.windows.entries()) {
@@ -154,11 +156,35 @@ function createAmigoPlayoffService({ repository: repo, calendar, standings, stan
     });
   }
   function project(input, schedule, table) {
-    return inScope(input) ? { playoffs:evaluate(clock.nowMs(),schedule,table).state } : {};
+    return inScope(input) ? { [FIELD]:evaluate(clock.nowMs(),schedule,table).state } : {};
   }
   function scheduleSummary(input) {
-    return inScope(input) ? {playoffs:{configured:!!repo.configured(),startsAtMs:START,endsAtMs:END}} : {};
+    return inScope(input) ? {[FIELD]:{configured:!!repo.configured(),startsAtMs:START,endsAtMs:END}} : {};
   }
   return { configure, tick, project, scheduleSummary };
 }
-module.exports = { createAmigoPlayoffService };
+// Match a configured season before dispatching requests. Each scheduler pass
+// runs both leagues in separate transactions, even if one needs recovery.
+function createLeaguePlayoffService({repositories, ...dependencies}) {
+  const services = new Map(repositories.map(repository=>[
+    repository.rules, createAmigoPlayoffService({...dependencies,repository}),
+  ]));
+  const lookup = input => services.get(getPlayoffRules(input.leagueId,input.seasonId));
+  return {
+    configure(input) {
+      const service = lookup(input);
+      ensure(service,"MISSING");
+      return service.configure(input);
+    },
+    project: (input, schedule, table) => lookup(input)?.project(input,schedule,table) || {},
+    scheduleSummary: input => lookup(input)?.scheduleSummary(input) || {},
+    tick() {
+      const failures = [];
+      for (const service of services.values()) {
+        try { service.tick(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length) throw failures[0];
+    },
+  };
+}
+module.exports = { createAmigoPlayoffService, createLeaguePlayoffService };

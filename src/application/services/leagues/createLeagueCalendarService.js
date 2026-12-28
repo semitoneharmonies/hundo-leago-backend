@@ -1,8 +1,10 @@
 const {digest,clientKey}=require('../../../domain/leagues/leagueCommunicationPolicy');
+const {GOON}=require('../../../domain/matchups/amigoPlayoffs');
 const {fail,input,calendar,plan,blockedReason}=require('../../../domain/leagues/leagueCalendarPolicy');
 function createLeagueCalendarService({repository,leagueAuthorization,clock}) {
  function state(leagueId){if(!repository)fail('Calendar controls are not available yet.','LEAGUE_CALENDAR_UNAVAILABLE');return repository.state(leagueId);}
  function project(s){return {leagueId:s.league.id,seasonId:s.season?.id??null,timeZone:s.league.timezone,
+  ...(s.playoffsConfigured&&s.league.id===GOON.LEAGUE&&s.season?.id===GOON.SEASON?{playoffQualifiers:GOON.QUALIFIERS}:{}),
   blockedReason:blockedReason(s),events:repository.events?.(s.league.id,clock.nowMs())||[],
   serverNowMs:clock.nowMs(),...(s.season?calendar(s):{calendar:null,weeks:[]}),
   weekOneShift:s.fadCount===0&&s.currentGeneration&&s.weeks[0]?.status==='scheduled'&&s.weeks[0].starts_at_ms>clock.nowMs()
