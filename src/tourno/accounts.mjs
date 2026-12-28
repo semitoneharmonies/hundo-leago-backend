@@ -3,6 +3,7 @@ import {createRoomService} from './rooms.mjs'
 import {countries,puckDrop} from './tournament.mjs'
 import {poolCounts} from './rules.mjs'
 import {createFeed} from './feed.mjs'
+import {createGoalLogs} from './goalLog.mjs'
 import {createAutoScoring,scorerId} from './autoScoring.mjs'
 import {auctionPaused,auctionSchedule} from './rules.mjs'
 import {verifyBankHistory} from './bank.mjs'
@@ -44,6 +45,7 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
   function authenticate(actor){
     if(!actor?.id||!actor.name)reject(401,'SIGN_IN_REQUIRED','Sign in to Hundo to play Tourno.')
   }
+  const goalLogs=createGoalLogs()
   const accounts={
     missing,
     manager(actor,id){return {id,accountId:actor.id,name:actor.name,bot:false}},
@@ -61,6 +63,12 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
         players.set(m.id,{name,dailyAppearance:profile.appearance})
       }
       for(const m of [...result.members,...result.ranked])Object.assign(m,players.get(m.id))
+      if(room.source==='provider'){
+        for(const game of result.games){
+          const goals=goalLogs.read(game.id,game.result)
+          if(goals)game.result={...game.result,goals}
+        }
+      }
       return {...result,accountRoom:true,commissioner:result.members[0].name}
     },
     record({room,result,action,actor,now,firstBid,openedReplacement}){
@@ -160,7 +168,7 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
   const latest=db.prepare(`SELECT json_extract(data,'$.actorId') actorId,
     json_extract(data,'$.source') source, recorded_at_ms AS at FROM tourno_reports
     WHERE game_id=? ORDER BY revision DESC LIMIT 1`)
-  const scoring=createAutoScoring({clock,readFeed:feed.readFeed,fetchPage:scoreFetch,
+  const scoring=createAutoScoring({clock,goalLogs,readFeed:feed.readFeed,fetchPage:scoreFetch,
     latest:id=>latest.get(id),publish:(input,promote)=>publishReport(input,scorerId,promote)})
   const timer=setInterval(()=>{
     try{tick()}catch{console.error('Tourno auction alert delayed. Retrying on next tick.')}
@@ -197,7 +205,13 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
         }
         for(const room of visible.values())room.managers=room.managerNames.length
       }
-      return {rooms,openRooms,feed:'configured',canScore:actor.isAdmin===true,pools:{provider:poolCounts(verified.players)},countries,puckDrop,schedule:verified.games,now}
+      const schedule=verified.games.map(game=>{
+        const r=verified.results[game.id]
+        if(!r)return game
+        const {status,homeScore,awayScore,shootoutWinner}=r
+        return {...game,result:{status,homeScore,awayScore,shootoutWinner,goals:goalLogs.read(game.id,r)}}
+      })
+      return {rooms,openRooms,feed:'configured',canScore:actor.isAdmin===true,pools:{provider:poolCounts(verified.players)},countries,puckDrop,schedule,now}
     },
     room(actor,code){
       authenticate(actor)

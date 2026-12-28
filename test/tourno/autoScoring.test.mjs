@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {setImmediate} from 'node:timers/promises'
 import {createAutoScoring,scorerId} from '../../src/tourno/autoScoring.mjs'
 import {createTournoAccounts} from '../../src/tourno/accounts.mjs'
+import {createGoalLogs} from '../../src/tourno/goalLog.mjs'
 import {createFeed} from '../../src/tourno/feed.mjs'
 import {hockeyCanadaUrl} from '../../src/tourno/hockeyCanada.mjs'
 import {scoreboardUrl} from '../../src/tourno/worldJuniors.mjs'
@@ -51,10 +52,10 @@ function setup(t){
     return url===scoreboard?x.primary(options):x.secondary(options)
   }
   const latest=id=>metadata.get(id)
-  x.restart=()=>{
+  x.restart=goalLogs=>{
     x.worker?.close()
     x.feed=createFeed({db,clock:x.clock})
-    x.worker=createAutoScoring({clock:x.clock,fetchPage:x.fetchPage,log:s=>x.logs.push(s),
+    x.worker=createAutoScoring({goalLogs,clock:x.clock,fetchPage:x.fetchPage,log:s=>x.logs.push(s),
       readFeed:x.feed.readFeed,latest,publish:(r,promote)=>x.feed.publish(r,scorerId,promote)})
   }
   x.result=()=>x.feed.readFeed().results.G01
@@ -102,6 +103,24 @@ test('denied and throttled origins stay independent and respect Retry-After',asy
   assert.equal(x.result().status,'final')
   assert.deepEqual(x.calls.map(c=>c.url),[scoreboard,official,official,official])
   assert.ok(x.calls.every(c=>c.redirect==='error'))
+})
+
+test('denied game details do not block the league scoreboard or change fantasy credits',async t=>{
+  const x=setup(t)
+  x.restart(createGoalLogs())
+  x.secondary=()=>new Response('',{status:403})
+  await x.run(0)
+  assert.equal(x.calls.length,1)
+  await x.run(30000)
+  assert.match(x.calls[1].url,/match\/index/)
+  assert.equal(x.result().revision,1)
+  x.primary=()=>html(page('2nd period','Tomek'))
+  await x.run(60000)
+  await x.run(30000)
+  assert.equal(x.result().revision,2)
+  assert.equal(x.result().stats[1].playerId,'wjc27-CZE-petr-tomek')
+  assert.equal(x.calls.length,3)
+  assert.equal(x.calls[2].url,scoreboard)
 })
 
 test('a pending request cannot overlap another pass or publish after close',async t=>{

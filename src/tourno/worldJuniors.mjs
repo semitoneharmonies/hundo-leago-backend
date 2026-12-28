@@ -12,6 +12,11 @@ const matchIds=[
   558977,558971,558988,558973,558986,558967,558978,558968,558983,558974,
   558993,558994,558995,558996,558997,558998,558999,559000,559001
 ]
+export function matchUrl(game){
+  check(/^G(?:0[1-9]|1\d|2\d)$/.test(game.id),'Unknown WJC fixture.')
+  const date=new Date(Date.parse(game.startsAt)+3600000).toISOString().slice(0,10)
+  return 'https://www.eurolivescores.com/match/index/date/'+date+'/id/'+matchIds[Number(game.id.slice(1))-1]
+}
 function matchesFixture(row,game){
   const link=row.match(/href="https:\/\/www\.eurolivescores\.com\/match\/index\/date\/(\d{4}-\d\d-\d\d)\/id\/(\d+)"\s+itemprop="url"/)
   const stamp=row.match(/itemprop="startDate" content="(\d{4}-\d\d-\d\dT\d\d:\d\d)"/)?.[1]
@@ -26,16 +31,21 @@ names.set('USA','USA')
 const text=s=>s.replace(/&nbsp;|&#160;/gi,' ').replace(/&ndash;|&#8211;/gi,'–')
   .replace(/&#(\d{1,6});/g,(_,n)=>String.fromCodePoint(Number(n))).replace(/\s+/g,' ').trim()
 
-function lineup(line,team,players){
+export function goalieNames(line){
   // The first group is the starting goalie and backup. Never treat the
   // adjacent substitutes, team roster or unrecognized names as dressed.
   const [first,...groups]=line.split(/\s+–\s+/)
   const pair=first.match(/^([^(),]+) \(([^(),]+)\)$/)
-  const goalies=new Set(),skaters=new Set()
+  const goalies=new Set()
   if(pair&&groups.length&&pair.slice(1).every(name=>normalize(name).length>=2)){
     for(const name of pair.slice(1))goalies.add(normalize(name))
   }
-  for(const group of groups){
+  return goalies
+}
+
+function lineup(line,team,players){
+  const goalies=goalieNames(line),skaters=new Set()
+  for(const group of line.split(/\s+–\s+/).slice(1)){
     for(const label of group.split(',')){
       const hits=candidates(players,team,label.replace(/\s*\([AC]\)\.?$/i,''))
       if(hits.length===1)skaters.add(hits[0].id)

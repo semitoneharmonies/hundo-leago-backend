@@ -9,7 +9,7 @@ const minute=60_000,hour=60*minute
 const first=Date.parse(schedule[0].startsAt),end=Date.parse(schedule.at(-1).startsAt)+36*hour
 const automatic={allowUnmatched:true}
 
-async function readPage(url,signal,fetchPage,blocked,clock){
+async function readPage(url,signal,fetchPage,blocked,clock,denied=blocked){
   const origin=new URL(url).origin
   if(blocked.get(origin)>clock())return null
   const response=await fetchPage(url,{signal:AbortSignal.any([signal,AbortSignal.timeout(10000)]),redirect:'error'})
@@ -17,7 +17,7 @@ async function readPage(url,signal,fetchPage,blocked,clock){
     const retry=response.headers.get('retry-after')
     const now=clock()
     const backoff=Number.isFinite(Number(retry))?now+Number(retry)*1000:Date.parse(retry)
-    if([401,403].includes(response.status))blocked.set(origin,Infinity)
+    if([401,403].includes(response.status))denied.set(origin,Infinity)
     else if([429,503].includes(response.status))blocked.set(origin,Math.max(now+10*minute,backoff||0))
     await response.body?.cancel()
     throw new Error('HTTP '+response.status)
@@ -62,29 +62,41 @@ function signature(r){
 
 // One in-process worker on the existing scheduled-jobs host. Durable report
 // revisions arbitrate races with admins, restarts or another server instance.
-export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchPage=fetch,
+export function createAutoScoring({clock=Date.now,readFeed,latest,publish,goalLogs,fetchPage=fetch,
   log=message=>console.info(message)}){
   const stop=new AbortController(),blocked=new Map(),state=new Map()
+  // A late server restart can refill the read-only goal log even after
+  // scoring has closed. Leave the scoring deadline itself unchanged.
+  const detailsDenied=new Map()
+  let displayEnd=end
   let running=false,timer,scoreboardAfter=0
   async function run(){
     const now=clock()
-    if(running||stop.signal.aborted||now<first||now>end)return
+    if(running||stop.signal.aborted||now<first||now>displayEnd)return
     running=true
     try{
       const {games,results,players}=readFeed()
       const pages=new Map()
       // Never call the same scoreboard more than once per pass.
-      async function page(url){
+      async function page(url,denied=blocked){
         if(!pages.has(url)){
           if(url.startsWith('https://www.eurolivescores.com/')){
             const delay=scoreboardAfter-clock()
             if(delay>0)await wait(delay,undefined,{signal:stop.signal})
             scoreboardAfter=clock()+12000
           }
-          pages.set(url,readPage(url,stop.signal,fetchPage,blocked,clock))
+          pages.set(url,readPage(url,stop.signal,fetchPage,blocked,clock,denied))
         }
         return pages.get(url)
       }
+      async function refreshDetails(){
+        // Give the normal score polls priority and share their rate limits.
+        if(!goalLogs||detailsDenied.size||stop.signal.aborted||scoreboardAfter>clock()||
+          blocked.get('https://www.eurolivescores.com')>clock())return
+        // A denied match path must not disable polling the permitted league page.
+        await goalLogs.refresh({games,results,players},url=>page(url,detailsDenied),now,log)
+      }
+      if(now>end){await refreshDetails();return}
       for(const [i,game] of games.entries()){
         if(stop.signal.aborted)return
         const id=game.id,start=Date.parse(game.startsAt),old=results[id]
@@ -189,12 +201,15 @@ export function createAutoScoring({clock=Date.now,readFeed,latest,publish,fetchP
           log('Tourno '+id+' '+candidate.status+' revision '+(game.revision+1))
         }catch(error){if(!stop.signal.aborted)warn(error.message)}
       }
+      await refreshDetails()
     }finally{running=false}
   }
   function start(){
-    if(timer||stop.signal.aborted||clock()>end)return
+    if(timer||stop.signal.aborted)return
+    if(goalLogs)displayEnd=Math.max(end,clock()+30*minute)
+    if(clock()>displayEnd)return
     const tick=()=>{
-      if(clock()>end){close();return}
+      if(clock()>displayEnd){close();return}
       run().catch(()=>log('Tourno scoring pass failed. Retrying.'))
     }
     timer=setInterval(tick,30000)
