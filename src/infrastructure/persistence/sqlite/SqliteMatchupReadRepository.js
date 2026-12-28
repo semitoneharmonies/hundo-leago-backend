@@ -3,6 +3,7 @@ const {
   mapRepositoryError,
   repositoryError,
 } = require("./SqliteRepositoryError");
+const { readAmigoRetiredWeek } = require("./readAmigoRetiredWeek");
 
 const UUID_PATTERN =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -189,12 +190,14 @@ function createSqliteMatchupReadRepository({ database } = {}) {
       const scope = seasonScope(input);
       const season = readSeason(scope);
       if (!season) return null;
+      const retired = readAmigoRetiredWeek(database, scope.leagueId, scope.seasonId);
+      const active = row => row.matchup_week_id !== retired;
       return Object.freeze({
         season,
         health: readHealth(season),
-        weeks: freezeRows(weeksStatement.all(scope)),
-        matchups: freezeRows(matchupsStatement.all(scope)),
-        byes: freezeRows(byesStatement.all(scope)),
+        weeks: freezeRows(weeksStatement.all(scope).filter(w => w.id !== retired)),
+        matchups: freezeRows(matchupsStatement.all(scope).filter(active)),
+        byes: freezeRows(byesStatement.all(scope).filter(active)),
       });
     } catch (error) {
       throw mapRepositoryError(error, {
@@ -214,7 +217,8 @@ function createSqliteMatchupReadRepository({ database } = {}) {
         weekStatement.all(scope),
         "The matchup week scope is ambiguous."
       );
-      if (!week) return null;
+      if (!week || (week.status === "cancelled" &&
+          week.id === readAmigoRetiredWeek(database, scope.leagueId, scope.seasonId))) return null;
       return Object.freeze({
         week,
         matchups: freezeRows(weekMatchupsStatement.all(scope)),
@@ -264,7 +268,8 @@ function createSqliteMatchupReadRepository({ database } = {}) {
         matchupStatement.all(scope),
         "The matchup scope is ambiguous."
       );
-      if (!matchup) return null;
+      if (!matchup || (matchup.week_status === "cancelled" &&
+          scope.weekId === readAmigoRetiredWeek(database, scope.leagueId, scope.seasonId))) return null;
       const result = one(
         resultStatement.all(scope),
         "The official matchup result is ambiguous."

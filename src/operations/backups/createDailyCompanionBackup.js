@@ -47,7 +47,7 @@ function dailyType(file) {
     db.exec("PRAGMA busy_timeout=5000");
     demand(db.prepare("PRAGMA application_id").get().application_id === APPLICATION_ID && db.prepare("PRAGMA user_version").get().user_version === 1, "DAILY_BACKUP_TYPE_INVALID");
     const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(x => x.name);
-    demand(["rooms", "sent_reminders", "slates"].every(name => tables.includes(name)) && tables.every(name => ["rooms", "sent_reminders", "slates", "daily_profiles", "daily_notification_preferences"].includes(name)), "DAILY_BACKUP_TYPE_INVALID");
+    demand(["rooms", "sent_reminders", "slates"].every(name => tables.includes(name)) && tables.every(name => ["rooms", "sent_reminders", "slates", "daily_profiles", "daily_notification_preferences", "daily_guest_sessions"].includes(name)), "DAILY_BACKUP_TYPE_INVALID");
   } finally { db.close(); }
 }
 const namespace = config => config.objectStorage.prefix + "companions/daily/";

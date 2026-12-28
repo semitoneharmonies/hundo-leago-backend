@@ -1,4 +1,5 @@
 const express = require("express");
+const { createDailyGuestAccess, guestEndpoints, sessionEndpoints } = require("./dailyGuestAccess");
 
 const base = "/api/v1/daily";
 const endpoints = [
@@ -25,7 +26,9 @@ const endpoints = [
   ["POST", base + "/rooms/:roomId/close", "closeRoom"],
 ];
 
-function createHundoDailyRouter({ requestSecurity, service, getActor, nowMs, playerDetails = null }) {
+const guestRoutes = guestEndpoints(endpoints);
+
+function createHundoDailyRouter({ requestSecurity, service, getActor, nowMs, playerDetails = null, guestAccess = null }) {
   const router = express.Router();
   for (const name of ["assignRequestId", "securityHeaders", "credentialedCors",
     "requireAllowedOrigin", "requireJson", "requireCompatibleFetchMetadata"]) {
@@ -33,15 +36,27 @@ function createHundoDailyRouter({ requestSecurity, service, getActor, nowMs, pla
   }
   router.use(express.json({ limit: "4kb", strict: true }));
 
-  for (const [method, path, action] of endpoints) {
+  const guests = guestAccess && createDailyGuestAccess(guestAccess, service);
+  if (guests) for (const [method, path] of sessionEndpoints) {
+    router[method.toLowerCase()](path, (request, response) => {
+      const data = guests.session(request, response);
+      response.set("Cache-Control", "private, no-store").json({
+        data, meta: { requestId: requestSecurity.getRequestId(request), serverNowMs: nowMs() },
+      });
+    });
+  }
+  for (const [method, path, action] of guests ? [...endpoints, ...guestRoutes] : endpoints) {
     const reading = method === "GET";
+    const guest = path.startsWith(base + "/guest/");
+    const accountAuth = reading ? requestSecurity.authenticateBootstrap : requestSecurity.authenticateUnsafe;
     router[method.toLowerCase()](path,
-      reading ? requestSecurity.authenticateBootstrap : requestSecurity.authenticateUnsafe,
+      ...(guest ? [] : [accountAuth]),
       async (request, response, next) => {
         try {
-          const session = reading ? requestSecurity.getSessionBootstrap(request) : requestSecurity.getAuthenticatedSession(request);
+          const actor = guest ? guests.actor(request, response, action)
+            : getActor(reading ? requestSecurity.getSessionBootstrap(request) : requestSecurity.getAuthenticatedSession(request));
           const data = await service[action]({
-            actor: getActor(session), roomId: request.params.roomId,
+            actor, roomId: request.params.roomId,
             input: request.body, query: request.query, requestId: request.get("idempotency-key"),
           });
           // Rank the response using the same current-season stats as the player cards.
@@ -69,4 +84,4 @@ function createHundoDailyRouter({ requestSecurity, service, getActor, nowMs, pla
   return router;
 }
 
-module.exports = { createHundoDailyRouter, dailyEndpoints: endpoints };
+module.exports = { createHundoDailyRouter, dailyEndpoints: [...endpoints, ...guestRoutes, ...sessionEndpoints] };

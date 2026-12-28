@@ -1977,6 +1977,7 @@ function createMatchupScheduleService({
 }
 
 module.exports = {
+  occurrenceSpecifications,
   MATCHUP_SCHEDULE_SERVICE_CODES,
   MatchupScheduleServiceError,
   createMatchupScheduleService,

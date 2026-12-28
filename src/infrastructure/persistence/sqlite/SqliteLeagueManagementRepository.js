@@ -3,6 +3,7 @@ const {evaluateTeamRosterLegality}=require('../../../application/services/league
 const {evaluateMatchupLineupLegality}=require('../../../domain/matchups/matchupLegalityPolicy');
 const {createSqliteLeagueCommunicationRepository}=require('./SqliteLeagueCommunicationRepository');
 const {createSqliteSeasonRolloverPreviewRepository}=require('./SqliteSeasonRolloverPreviewRepository');
+const {readAmigoRetiredWeek}=require('./readAmigoRetiredWeek');
 function createSqliteLeagueManagementRepository({database,expandedScoringEnabled=false,nowMs=Date.now}) {
   const workspace=createSqliteTeamWorkspaceRepository({database,expandedScoringEnabled,nowMs});
   const communications=createSqliteLeagueCommunicationRepository({database});
@@ -55,7 +56,8 @@ function createSqliteLeagueManagementRepository({database,expandedScoringEnabled
         }}
         return {...t,cardStatus:drafts.some(d=>d.status==='cards_open')?(cards.find(c=>c.teamId===t.id)?.status||'not_created'):null,roster};
       });
-      const weeks=s?database.prepare('SELECT id,sequence,status,starts_at_ms AS startsAtMs,ends_at_ms AS endsAtMs,locks_at_ms AS locksAtMs FROM matchup_weeks WHERE league_id=? AND season_id=? ORDER BY sequence').all(leagueId,s.id):[];
+      const retired=s?readAmigoRetiredWeek(database,leagueId,s.id):null;
+      const weeks=s?database.prepare('SELECT id,sequence,status,starts_at_ms AS startsAtMs,ends_at_ms AS endsAtMs,locks_at_ms AS locksAtMs FROM matchup_weeks WHERE league_id=? AND season_id=? AND id IS NOT ? ORDER BY sequence').all(leagueId,s.id,retired):[];
       const calendarIssues=[];
       if(!s)calendarIssues.push('NO_CURRENT_SEASON');
       else {

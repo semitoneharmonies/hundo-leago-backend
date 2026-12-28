@@ -39,6 +39,7 @@ function isRepositoryVersionConflict(error) {
 }
 
 function createRunMatchupOccurrencesJob({
+  advancePlayoffs,
   repository,
   executionGuard,
   handlers,
@@ -174,6 +175,8 @@ function createRunMatchupOccurrencesJob({
           summary.status = "failed";
         }
       }
+      // Seed from official results after this pass, including any rollover retries.
+      advancePlayoffs?.();
       return summary;
     },
   });

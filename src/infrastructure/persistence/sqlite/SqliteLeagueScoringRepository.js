@@ -1,4 +1,5 @@
 const {publishLeagueChangeAnnouncement}=require('./leagueChangeAnnouncement');
+const {readAmigoRetiredWeek}=require('./readAmigoRetiredWeek');
 const crypto=require('node:crypto');
 const {fail,ruleAt}=require('../../../domain/leagues/leagueScoringPolicy');
 const {createSqliteNotificationWriter}=require('./SqliteNotificationWriter');
@@ -11,8 +12,10 @@ function createSqliteLeagueScoringRepository({database,leagueOutboxWriter}) {
     state(leagueId) {
       const league=database.prepare('SELECT id,status,current_season_id,version FROM leagues WHERE id=?').get(leagueId);
       if(!league)fail('The league was not found.','LEAGUE_NOT_FOUND');
+      const retired=readAmigoRetiredWeek(database,leagueId,league.current_season_id);
       return {league,season:database.prepare('SELECT * FROM seasons WHERE league_id=? AND id=?').get(leagueId,league.current_season_id)||null,
-        weeks:database.prepare('SELECT * FROM matchup_weeks WHERE league_id=? AND season_id=? ORDER BY sequence').all(leagueId,league.current_season_id),
+        weeks:database.prepare('SELECT * FROM matchup_weeks WHERE league_id=? AND season_id=? ORDER BY sequence').all(leagueId,league.current_season_id)
+          .filter(w=>w.id!==retired),
         finalWeeks:database.prepare("SELECT DISTINCT matchup_week_id FROM matchups WHERE league_id=? AND season_id=? AND status='final' ORDER BY matchup_week_id").all(leagueId,league.current_season_id).map(r=>r.matchup_week_id),
         rules:database.prepare('SELECT r.*,u.display_name AS actor_name FROM league_scoring_rules r JOIN users u ON u.id=r.actor_user_id WHERE r.league_id=? AND r.season_id=? ORDER BY revision DESC').all(leagueId,league.current_season_id)};
     },

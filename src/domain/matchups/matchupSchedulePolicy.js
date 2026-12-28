@@ -902,6 +902,7 @@ function planMatchupSchedule({
 }
 
 module.exports = {
+  makeUtcMsForTZ,
   defaultSeasonCalendar,
   isDefaultSeasonCalendar,
   isDefaultWeekStart,

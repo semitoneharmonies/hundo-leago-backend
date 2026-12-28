@@ -7,6 +7,8 @@ const { createDailyGameDisplay } = require("./createDailyGameDisplay");
 const { auctionStartOptions, parseAuctionStart, validateAuctionFormat, auctionRules, eligibleGames } = require("./dailySchedule");
 const { validateDailyAppearance } = require("./dailyProfile");
 const { requireActor } = require("./dailyRoom");
+const { guestName } = require("./dailyGuest");
+const { randomUUID } = require("node:crypto");
 const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences } = require("./dailyNotifications");
 const { spectatorChatSetting } = require("./dailyChat");
 const { capBonusBasisPoints } = require("./dailyTeamScore");
@@ -302,9 +304,16 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     })().finally(() => { maintenance = null; });
     return maintenance;
   }
-  // A fresh install opens its sidecar only on the first room creation. Existing rooms
+  // A fresh install opens its sidecar only on an explicit write. Existing rooms
   // resume after a restart even when no manager has the page open.
   return {
+    createGuest({ input, sessionTokenDigest, csrfTokenDigest }) {
+      const name = guestName(input);
+      const id = "daily-guest:" + randomUUID();
+      return writable().createGuest({ id, name: name + " (Guest)", sessionTokenDigest, csrfTokenDigest });
+    },
+    findGuest: digest => existing()?.findGuest(digest) ?? null,
+    endGuest: digest => required().endGuest(digest),
     recentWinners: ({ actor }) => {
       requireActor(actor);
       return existing()?.listRecentWinners({ actor }) || { rooms: [] };

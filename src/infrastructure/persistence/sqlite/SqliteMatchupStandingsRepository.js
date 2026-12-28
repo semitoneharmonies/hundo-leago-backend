@@ -1,4 +1,6 @@
 const { isCorrectionSource } = require("../../../domain/matchups/resultCorrectionSourcePolicy");
+const { WINDOWS } = require("../../../domain/matchups/amigoPlayoffs");
+const { readAmigoRetiredWeek } = require("./readAmigoRetiredWeek");
 const {
   REPOSITORY_ERROR_CODES,
   mapRepositoryError,
@@ -459,20 +461,33 @@ function createSqliteMatchupStandingsRepository({ database } = {}) {
           "The standings rule version is invalid."
         );
       }
-      const weeks = weekStatement.all(scope);
-      const matchups = matchupStatement.all(scope);
-      const byes = byeStatement.all(scope);
+      const allWeeks = weekStatement.all(scope);
+      const allGames = matchupStatement.all(scope);
+      const retired = readAmigoRetiredWeek(database, scope.leagueId, scope.seasonId);
+      const excluded = new Set(retired ? allWeeks.filter(w =>
+        WINDOWS.some(round => round.weekKey === w.week_key) || w.id === retired
+      ).map(w => w.id) : []);
+      const regular = row => !excluded.has(row.matchup_week_id);
+      const weeks = retired ? allWeeks.filter(w => !excluded.has(w.id)) : allWeeks;
+      const matchups = retired ? allGames.filter(regular) : allGames;
+      const allByes = byeStatement.all(scope);
+      const byes = retired ? allByes.filter(regular) : allByes;
       const schedule = validateSchedule({
         scope,
         weeks,
         matchups,
         byes,
       });
-      const resultSelection = selectOfficialResults({
+      const allResults = selectOfficialResults({
         rows: resultStatement.all(scope),
-        matchups,
+        matchups: allGames,
         scope,
       });
+      const regularIds = retired && new Set(matchups.map(game => game.id));
+      const resultSelection = retired ? {
+        officialMatchupIds: allResults.officialMatchupIds,
+        officialResults: allResults.officialResults.filter(row => regularIds.has(row.matchup_id)),
+      } : allResults;
       const missingMatchupIds = matchups
         .map((matchup) => matchup.id)
         .filter(
@@ -510,6 +525,9 @@ function createSqliteMatchupStandingsRepository({ database } = {}) {
         results: freezeRows(
           resultSelection.officialResults
         ),
+        ...(retired ? {
+          playoffResults: freezeRows(allResults.officialResults.filter(row => !regularIds.has(row.matchup_id))),
+        } : {}),
       });
     } catch (error) {
       throw mapRepositoryError(error, { operation: "readAuthoritativeStandingsContext", tableName: "matchup_results" });

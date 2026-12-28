@@ -1,4 +1,6 @@
 const {publishLeagueChangeAnnouncement,changedDates}=require('./leagueChangeAnnouncement');
+const {readAmigoRetiredWeek}=require('./readAmigoRetiredWeek');
+const {WINDOWS}=require('../../../domain/matchups/amigoPlayoffs');
 const crypto=require('node:crypto');
 const {leagueCalendarEvents}=require('./leagueCalendarEvents');
 const {fail,SEASON_FIELDS,WEEK_FIELDS}=require('../../../domain/leagues/leagueCalendarPolicy');
@@ -14,11 +16,14 @@ function createSqliteLeagueCalendarRepository({database,leagueOutboxWriter,stagi
    if(!league)fail('The league was not found.','LEAGUE_NOT_FOUND');
    const season=database.prepare('SELECT * FROM seasons WHERE league_id=? AND id=?').get(leagueId,league.current_season_id)||null;
    const currentGeneration=database.prepare("SELECT * FROM season_matchup_schedule_generations WHERE league_id=? AND season_id=? AND status='current'").get(leagueId,league.current_season_id)||null;
-   return {league,season,currentGeneration,
+   const retired=readAmigoRetiredWeek(database,leagueId,league.current_season_id);
+   const playoffsConfigured=!!retired;
+   return {league,season,currentGeneration,playoffsConfigured,
     unfinishedDraft:database.prepare("SELECT EXISTS(SELECT 1 FROM free_agent_drafts WHERE league_id=? AND season_id=? AND status<>'completed') OR EXISTS(SELECT 1 FROM free_agent_draft_readiness_operations r WHERE r.league_id=? AND r.season_id=? AND r.created_fad_id IS NULL AND NOT EXISTS(SELECT 1 FROM free_agent_drafts d WHERE d.league_id=r.league_id AND d.season_id=r.season_id)) AS present").get(leagueId,league.current_season_id,leagueId,league.current_season_id).present===1,
     fadCount:database.prepare('SELECT COUNT(*) n FROM free_agent_drafts WHERE league_id=? AND season_id=?').get(leagueId,league.current_season_id).n,
     resultWeekIds:database.prepare('SELECT DISTINCT m.matchup_week_id AS id FROM matchups m JOIN matchup_results r ON r.league_id=m.league_id AND r.matchup_id=m.id WHERE m.league_id=? AND m.season_id=? ORDER BY m.matchup_week_id').all(leagueId,league.current_season_id).map(r=>r.id),
-    weeks:database.prepare('SELECT * FROM matchup_weeks WHERE league_id=? AND season_id=? ORDER BY sequence').all(leagueId,league.current_season_id),
+    weeks:database.prepare('SELECT * FROM matchup_weeks WHERE league_id=? AND season_id=? ORDER BY sequence').all(leagueId,league.current_season_id)
+      .filter(w=>!playoffsConfigured||(w.id!==retired&&!WINDOWS.some(round=>round.weekKey===w.week_key))),
     jobs:database.prepare(`SELECT j.*,b.owning_matchup_week_id AS weekId FROM job_runs j
      JOIN matchup_schedule_job_bindings b ON b.league_id=j.league_id AND b.job_run_id=j.id
      JOIN season_matchup_schedule_generations g ON g.league_id=b.league_id AND g.season_id=b.season_id

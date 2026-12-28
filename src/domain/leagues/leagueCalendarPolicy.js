@@ -33,6 +33,7 @@ function input(value) {
 function projectDates(row,fields) { return Object.fromEntries(Object.entries(fields).map(([key,column])=>[key,row[column]])); }
 function calendar(s) { return {calendar:projectDates(s.season,SEASON_FIELDS),weeks:s.weeks.map(w=>({id:w.id,...projectDates(w,WEEK_FIELDS)}))}; }
 function blockedReason(s) {
+ if(s.playoffsConfigured)return "This season's playoff dates and scoring weeks are protected. The bracket advances automatically from official results.";
  return s.currentGeneration&&s.unfinishedDraft
   ? 'The matchup calendar is bound to unfinished Free Agent Draft processing. Use the draft timing or schedule recovery controls. Season calendar editing becomes available when the draft completes.' : null;
 }

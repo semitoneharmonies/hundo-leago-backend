@@ -7,6 +7,8 @@ import {createGoalLogs} from './goalLog.mjs'
 import {createAutoScoring,scorerId} from './autoScoring.mjs'
 import {auctionPaused,auctionSchedule} from './rules.mjs'
 import {verifyBankHistory} from './bank.mjs'
+import {rosterId} from './rosters.mjs'
+import {changeChat,chatView} from './chat.mjs'
 
 function reject(status,code,message){
   throw Object.assign(new Error(message),{status,code:'TOURNO_'+code})
@@ -110,8 +112,23 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
   }
   const feed=createFeed({db,clock})
   const service=createRoomService({db,accounts,clock,readFeed:feed.readFeed})
+  // Only this World Juniors event is public after the opening auction. Fail
+  // closed if a second room exists. The browser cannot choose a room to watch.
+  const candidates=db.prepare(`SELECT code FROM tourno_rooms
+    WHERE json_extract(data,'$.source')='provider' AND json_extract(data,'$.practice')=0
+      AND json_extract(data,'$.poolId')=? LIMIT 2`)
+  function singleRoom(now){
+    if(now<auctionSchedule[0].endsAt)return null
+    const matches=candidates.all(rosterId)
+    return matches.length===1?matches[0].code:null
+  }
   const roomsByCode=db.prepare('SELECT code,data FROM tourno_rooms')
   const update=db.prepare('UPDATE tourno_rooms SET data=? WHERE code=?')
+  const roomData=db.prepare('SELECT data FROM tourno_rooms WHERE code=?')
+  function requireSeat(actor,code){
+    authenticate(actor)
+    if(typeof code!=='string'||!/^[0-9A-F]{8}$/.test(code)||!seat.get(actor.id,code))missing()
+  }
   function admin(actor){
     authenticate(actor)
     if(actor.isAdmin!==true)reject(403,'ADMIN_REQUIRED','Only platform administrators can manage game reports.')
@@ -191,6 +208,10 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
         reject(400,'REPORT_REJECTED',error.message)
       }
     },
+    watch(){
+      const code=singleRoom(clock())
+      return {countries,room:code?service.spectate(code):null}
+    },
     event(actor){
       authenticate(actor)
       const rooms=recent.all(actor.id).map(r=>({code:r.code,title:r.title,mode:r.practice?'practice':'local'}))
@@ -211,12 +232,31 @@ export function createTournoAccounts({database:db,daily,notificationWriter,clock
         const {status,homeScore,awayScore,shootoutWinner}=r
         return {...game,result:{status,homeScore,awayScore,shootoutWinner,goals:goalLogs.read(game.id,r)}}
       })
-      return {rooms,openRooms,feed:'configured',canScore:actor.isAdmin===true,pools:{provider:poolCounts(verified.players)},countries,puckDrop,schedule,now}
+      const current=singleRoom(now)
+      const featured=current?{memberCode:seat.get(actor.id,current)?current:null}:null
+      return {rooms,openRooms,featured,feed:'configured',canScore:actor.isAdmin===true,pools:{provider:poolCounts(verified.players)},countries,puckDrop,schedule,now}
     },
     room(actor,code){
-      authenticate(actor)
-      if(typeof code!=='string'||!/^[0-9A-F]{8}$/.test(code)||!seat.get(actor.id,code))missing()
+      requireSeat(actor,code)
       return {room:service.view(code,actor)}
+    },
+    chat(actor,code){
+      requireSeat(actor,code)
+      // Chat polls do not need a standings calculation or a Daily profile read.
+      const room=JSON.parse(roomData.get(code).data)
+      accounts.identify(room,actor)
+      const members=room.members.map(({id,accountId})=>({id,name:nameFor.get(accountId)?.name}))
+      return chatView(room,{members,complete:room.alerts?.complete!=null})
+    },
+    postChat(actor,input,requestId){
+      const code=input?.code
+      return transaction(()=>{
+        requireSeat(actor,code)
+        const view=service.view(code,actor)
+        const room=JSON.parse(roomData.get(code).data)
+        if(changeChat(room,view,input,requestId,clock()))update.run(JSON.stringify(room),code)
+        return chatView(room,view)
+      })
     },
     command(actor,input){
       authenticate(actor)

@@ -3,6 +3,9 @@
 const express = require("express");
 
 const tournoEndpoints = [
+  ["GET", "/api/v1/tourno/watch", "watch"],
+  ["GET", "/api/v1/tourno/chat", "chat"],
+  ["POST", "/api/v1/tourno/chat", "postChat"],
   ["GET", "/api/v1/tourno/event", "event"],
   ["GET", "/api/v1/tourno/room", "room"],
   ["POST", "/api/v1/tourno/command", "command"],
@@ -19,6 +22,15 @@ function createHundoTournoRouter({ requestSecurity, service, getActor, platformA
   router.use(express.json({ limit: "16kb", strict: true }));
 
   for (const [method, path, action] of tournoEndpoints) {
+    if (action === "watch") {
+      // Public projection only. Never accept a room code, actor or seat.
+      router.get(path, (request, response) => {
+        response.set("Cache-Control", "no-store").json({
+          data: service.watch(), meta: { requestId: requestSecurity.getRequestId(request), serverNowMs: nowMs() },
+        });
+      });
+      continue;
+    }
     const reading = method === "GET";
     router[method.toLowerCase()](path,
       reading ? requestSecurity.authenticateBootstrap : requestSecurity.authenticateUnsafe,
@@ -35,6 +47,8 @@ function createHundoTournoRouter({ requestSecurity, service, getActor, platformA
         const data = action === "reports" ? service.reports(actor)
           : action === "publish" ? service.publish(actor, request.body)
           : action === "event" ? service.event(actor)
+          : action === "chat" ? service.chat(actor, request.query.code)
+          : action === "postChat" ? service.postChat(actor, request.body, request.get("idempotency-key"))
           : action === "room" ? service.room(actor, request.query.code)
           : service.command(actor, request.body);
         response.set("Cache-Control", "private, no-store").json({

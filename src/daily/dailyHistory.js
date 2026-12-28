@@ -2,6 +2,7 @@
 
 const { reject, roomView } = require("./dailyRoom");
 const { winnerComment } = require("./dailyWinnerComments");
+const { isDailyGuest } = require("./dailyGuest");
 
 const LEADERBOARD_SORTS = new Set(["username", "wins", "participations", "winPercentage", "averageTeamSalary"]);
 function validateLeaderboardQuery(query = {}) {
@@ -54,6 +55,7 @@ function leaderboard(rooms, names, { sort, direction }) {
     }
     const winners = new Set(room.winners.map(winner => winner.id));
     for (const member of room.members) {
+      if (isDailyGuest(member.id)) continue;
       if (!totals.has(member.id)) totals.set(member.id, { userId: member.id, username: username(member, names), wins: 0, participations: 0, salary: 0 });
       const entry = totals.get(member.id);
       entry.wins += Number(winners.has(member.id));

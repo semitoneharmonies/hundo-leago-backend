@@ -352,6 +352,9 @@ describe("M3-06 account security policies", () => {
       ])
     );
     assert.deepEqual(summary, {
+      daily_guest_start: { network: [12, HOUR_MS, "attempts"] },
+      daily_guest_create: { network: [20, HOUR_MS, "attempts"], subject: [5, HOUR_MS, "attempts"] },
+      daily_guest_write: { network: [1200, 15 * MINUTE_MS, "attempts"], subject: [300, 15 * MINUTE_MS, "attempts"] },
       mr_boni_start: { network: [60, HOUR_MS, 'attempts'], subject: [30, HOUR_MS, 'attempts'] },
       mr_boni_checkpoint: { network: [90, 15 * MINUTE_MS, 'attempts'], subject: [18, 15 * MINUTE_MS, 'attempts'] },
       mr_boni_name: { network: [60, 15 * MINUTE_MS, 'attempts'], subject: [12, 15 * MINUTE_MS, 'attempts'] },

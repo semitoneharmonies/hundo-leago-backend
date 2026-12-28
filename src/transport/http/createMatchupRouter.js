@@ -302,6 +302,7 @@ function createMatchupRouter({
     read("readMatchup")
   );
   router.get(`${base}/standings`, requestSecurity.authenticateBootstrap, read("readStandings"));
+  router.post(`${base}/playoffs`, requestSecurity.authenticateUnsafe, write("configurePlayoffs"));
   router.post(`${base}/matchup-schedules`, requestSecurity.authenticateUnsafe, write("generateSchedule"));
   router.patch(
     `${base}/matchup-weeks/:weekId`,

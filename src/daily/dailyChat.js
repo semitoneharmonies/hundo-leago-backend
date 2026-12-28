@@ -1,6 +1,7 @@
 "use strict";
 
 const { reject } = require("./dailyRoom");
+const { isDailyGuest } = require("./dailyGuest");
 
 function chatText(value) {
   if (typeof value !== "string" || value.length > 280 || !value.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) {
@@ -16,7 +17,7 @@ function spectatorChatSetting(value = false) {
 
 function requireChatAccess(room, userId) {
   if (typeof userId !== "string" || !userId ||
-      (!room.members.some(member => member.id === userId) && room.allowSpectatorChat !== true)) {
+      (!room.members.some(member => member.id === userId) && (room.allowSpectatorChat !== true || isDailyGuest(userId)))) {
     reject(403, "DAILY_MEMBERSHIP_REQUIRED", "Only room members can use this chat.");
   }
 }

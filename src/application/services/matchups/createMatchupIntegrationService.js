@@ -185,6 +185,7 @@ function statisticsProviders(value) {
 }
 
 function createMatchupIntegrationService({
+  amigoPlayoffs,
   leagueAuthorization,
   readRepository,
   scheduleService,
@@ -313,6 +314,7 @@ function createMatchupIntegrationService({
     const schedule = requireSchedule(input);
     return Object.freeze({
       code: "MATCHUP_WEEKS_FOUND",
+      ...amigoPlayoffs?.scheduleSummary(input),
       leagueId: input.leagueId,
       seasonId: input.seasonId,
       health: Object.freeze({ statistics: sourceHealth(schedule.health) }),
@@ -435,6 +437,7 @@ function createMatchupIntegrationService({
     return Object.freeze({
       code: "MATCHUP_STANDINGS_FOUND",
       ...standings,
+      ...amigoPlayoffs?.project(input, schedule, standings),
       health: Object.freeze({ statistics: sourceHealth(schedule.health) }),
     });
   }
@@ -691,6 +694,7 @@ function createMatchupIntegrationService({
 
   return Object.freeze({
     correctResult,
+    configurePlayoffs: input => amigoPlayoffs.configure(input),
     generateSchedule,
     listWeeks,
     readCurrentWeek,

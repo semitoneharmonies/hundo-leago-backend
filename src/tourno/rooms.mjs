@@ -98,8 +98,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
     verifyBankHistory(room,feed)
     return feed
   }
-  function project(room,token,now,feed){
-    const me=seatId(room,token)
+  function project(room,me,now,feed){
     const {games,players,results,updatedAt}=feed
     const view=auctionView(room,players,me,now)
     if(!room.practice && room.startedAt===null && now>=opensAt)view.phase='void'
@@ -111,7 +110,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
     // room only. A successful command saves it. Reads and rejected bids don't.
     if(usesAuctionCalendar(room)&&bank.current?.status==='ready'){
       createWindow(room,{bank,phase:view.phase,done:board.done},bank.current.after,now)
-      return project(room,token,now,feed)
+      return project(room,me,now,feed)
     }
     return {...view,...board,bank,me,now,opensAt:room.startedAt??opensAt,capacity:rules.managers,rules,title:roomTitle(room.title),
       commissioner:room.members[0].name,code:room.code,format:room.format,source:room.source,
@@ -127,8 +126,26 @@ export function createRoomService({db,readFeed,clock,accounts}){
     const room=load(id)
     const now=clock(),feed=source(room)
     prepare(room,feed,now)
-    const result=project(room,token,now,feed)
+    const result=project(room,seatId(room,token),now,feed)
     return accounts?accounts.decorate(room,result):result
+  }
+  // Only the account service can select the single public tournament. Never
+  // borrow a manager's identity or include their pending bids in a public read.
+  function spectate(id){
+    const room=load(id)
+    const now=clock(),feed=source(room)
+    prepare(room,feed,now)
+    const result=accounts.decorate(room,project(room,null,now,feed))
+    if(!['locked','auction'].includes(result.phase)||result.ranked.length<2)return null
+    const {phase,title,commissioner,rules,members,ranked,form,players,bank,finals,provisional,
+      complete,updatedAt,games,endsAt}=result
+    const schedule=games.map(({result,...game})=>{
+      if(!result)return {...game,result:null}
+      const {status,homeScore,awayScore,shootoutWinner,goals}=result
+      return {...game,result:{status,homeScore,awayScore,shootoutWinner,goals}}
+    })
+    return {spectator:true,me:null,phase,title,commissioner,rules,members,ranked,form,players,bank,
+      finals,provisional,complete,updatedAt,games:schedule,now,endsAt,source:'provider'}
   }
   function execute(input,token){
     check(input && typeof input==='object' && !Array.isArray(input),'Missing command.')
@@ -184,7 +201,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
         }else{
           const me=seatId(room,token)
           if(action==='bid'){
-            if(input.after&&usesAuctionCalendar(room))project(room,token,now,feed)
+            if(input.after&&usesAuctionCalendar(room))project(room,me,now,feed)
             firstBid=room.lots.length===0
             if(room.windows?.length||input.after)checkWindow(room,feed,input.after,now)
             else if(room.source==='provider')check(!Object.keys(feed.results).length,'The tournament has already started.')
@@ -199,7 +216,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
               finishPractice(room,players,now,input.leaveOpen===true)
             }else if(action==='openBank'||action==='passBank'){
               check(action!=='passBank'||room.practice,'Only practice rooms can skip a replacement auction.')
-              createWindow(room,project(room,token,now,feed),input.after,now)
+              createWindow(room,project(room,me,now,feed),input.after,now)
               if(room.practice){
                 seedBankBots(room,players,now)
                 if(action==='passBank')finishBankPractice(room,players,now)
@@ -208,7 +225,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
               checkWindow(room,feed,input.after,now)
               finishBankPractice(room,players,now)
             }else if(action==='advance'){
-              const state=project(room,token,now,feed)
+              const state=project(room,me,now,feed)
               check(room.source==='sample' && state.phase==='locked','Only a locked sample room can replay games.')
               check(!pauseReplay(state.bank),'Complete the replacement auction first.')
               check(input.cursor===cursor(room.results),'The replay already advanced. Refresh to see the latest results.')
@@ -216,7 +233,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
                 // Fast-forward is bounded by the next actionable bank decision.
                 do{
                   advance(room.results,'day',players)
-                  const next=project(room,token,now,feed)
+                  const next=project(room,me,now,feed)
                   if(next.complete||pauseReplay(next.bank))break
                 }while(true)
               }else advance(room.results,step,players)
@@ -224,7 +241,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
           }
         }
       }
-      const result=project(room,newToken||token,now,feed)
+      const result=project(room,seatId(room,newToken||token),now,feed)
       if(action==='create')insert.run(room.code,JSON.stringify(room))
       if(accounts)accounts.record({room,result,action,actor:token,now,firstBid,
         openedReplacement:(room.windows?.length??0)>previousWindows})
@@ -234,7 +251,7 @@ export function createRoomService({db,readFeed,clock,accounts}){
       return response
     }catch(error){db.exec('ROLLBACK');throw error}
   }
-  return {view,execute,listOpenRooms}
+  return {view,execute,listOpenRooms,...(accounts?{spectate}:{})}
 }
 
 function cursor(results){

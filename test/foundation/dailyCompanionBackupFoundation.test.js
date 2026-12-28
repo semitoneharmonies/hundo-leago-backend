@@ -81,6 +81,23 @@ test("online WAL snapshot, private encryption, offsite GET and isolated restore 
   try { for (const table of ["rooms", "slates", "daily_profiles", "daily_notification_preferences", "sent_reminders"]) assert.deepEqual(db.prepare("SELECT * FROM " + table).all(), f.writer().prepare("SELECT * FROM " + table).all().map(row => ({ ...row }))); } finally { db.close(); }
 });
 
+test("Daily backups retain an optional guest session without persisting the raw cookie", async t => {
+  const f = fixture(t);
+  const { dailyGuestStore } = require("../../src/daily/dailyGuest");
+  const store = dailyGuestStore({ db: f.writer(), clock: Date.now, transaction: action => action() });
+  const raw = crypto.randomBytes(32);
+  store.createGuest({ id: "daily-guest:test", name: "Jules (Guest)", sessionTokenDigest: digest(raw), csrfTokenDigest: digest(crypto.randomBytes(32)) });
+  const result = await f.job().run();
+  assert.equal(result.status, "verified");
+  const target = path.join(f.scratch, "guest.sqlite3");
+  const restored = await restoreDailyCompanionBackupToCleanPath({ manifestObjectKey: result.manifestObjectKey, config: f.config, objectStorage: f.storage, temporaryRoot: f.scratch, targetDatabasePath: target });
+  assert.equal(restored.inspection.rowCounts.daily_guest_sessions, 1);
+  assert.equal(fs.readFileSync(target).includes(raw), false);
+  const db = new DatabaseSync(target, { readOnly: true });
+  try { assert.deepEqual(db.prepare("SELECT * FROM daily_guest_sessions").all(), f.writer().prepare("SELECT * FROM daily_guest_sessions").all()); }
+  finally { db.close(); }
+});
+
 test("legacy Daily without profiles restores, and same-hour restarts validate the immutable receipt without another upload", async t => {
   const f = fixture(t, { profiles: false, preferences: false }), first = f.job();
   const result = await first.run(); assert.equal(result.status, "verified");

@@ -81,6 +81,7 @@ function createSessionCookie({
   appEnv,
   publicFrontendOrigin,
   sameSite,
+  dailyGuest = false,
 } = {}) {
   if (
     !["local", "staging", "production"].includes(
@@ -114,9 +115,10 @@ function createSessionCookie({
   }
 
   const secure = appEnv !== "local";
-  const name = secure
+  const accountName = secure
     ? HOST_SESSION_COOKIE_NAME
     : LOCAL_SESSION_COOKIE_NAME;
+  const name = dailyGuest ? accountName + "_daily_guest" : accountName;
   const sameSiteValue =
     normalizedSameSite === "none"
       ? "None"

@@ -1843,21 +1843,186 @@ test("Hundo Daily plays a room through authenticated HTTP without changing seaso
   } finally { runtime.close(); }
 });
 
+test("Tourno serves a public read-only board and a private manager chat over HTTP", async t => {
+  const database = createDatabase(t);
+  const opening = require("../../src/tourno/rules.mjs").auctionSchedule[0];
+  let now = opening.opensAt - 1000;
+  const runtime = createTargetRuntime(runtimeOptions(database, {
+    securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
+  }));
+  try {
+    const base = await startRuntimeApp(t, runtime);
+    const [home, away, visitor] = ["Home", "Away", "Visitor"].map((name, i) => {
+      const id = uuid(8250 + i), email = name.toLowerCase() + "@example.test";
+      database.prepare(`INSERT INTO users
+        (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+        VALUES (?,?,?,?,?,'active',1,1,1)`).run(id, email, email, name, name.toLowerCase());
+      return { id, name };
+    });
+    const first = runtime.tourno.command(home, { action: "create", mode: "local", title: "Winter Cup" }).room;
+    const { code } = first;
+    runtime.tourno.command(away, { action: "join", code });
+    now = opening.opensAt;
+    for (const [index, actor] of [home, away].entries()) {
+      runtime.tourno.command(actor, { action: "bid", code, playerId: first.players[index].id, amount: index + 3 });
+    }
+    now = opening.endsAt;
+    const member = runtime.services.sessionService.issueForUser({ userId: home.id });
+    const outside = runtime.services.sessionService.issueForUser({ userId: visitor.id });
+    async function send(path, status, session, body, extras) {
+      const headers = browserHeaders({
+        ...(session && { Cookie: runtime.transport.sessionCookie.name + "=" + session.rawSessionToken,
+          "X-CSRF-Token": session.rawCsrfToken }), ...extras,
+      });
+      const response = await fetch(base + "/api/v1/tourno/" + path, {
+        method: body ? "POST" : "GET", headers, body: body && JSON.stringify(body),
+      });
+      const json = await response.json();
+      assert.equal(response.status, status, path + " " + JSON.stringify(json.error));
+      assert.match(response.headers.get("cache-control"), /no-store/);
+      return json.data;
+    }
+    const input = { code, text: "Good game!" };
+    await send("chat", 401, null, input);
+    await send("chat", 403, member, input, { "X-CSRF-Token": "invalid" });
+    await send("chat", 404, outside, input);
+    const sent = await send("chat", 200, member, input, { "Idempotency-Key": "first" });
+    assert.equal(sent.messages[0].userId, first.me);
+    const changes = database.prepare("SELECT total_changes() n");
+    const before = changes.get().n;
+    const watch = await send("watch?code=00000000", 200);
+    assert.equal(watch.room.spectator, true);
+    assert.equal(watch.room.ranked.length, 2);
+    assert.ok(!JSON.stringify(watch).includes(input.text));
+    await send("room?code=" + code, 401);
+    await send("chat?code=" + code, 401);
+    await send("chat?code=" + code, 404, outside);
+    assert.deepEqual(await send("chat?code=" + code, 200, member), sent);
+    assert.equal(changes.get().n, before);
+  } finally { runtime.close(); }
+});
+
+test("Daily guests join and win over HTTP without accounts, leaderboard entries, or access to other areas", async t => {
+  const database = createDatabase(t);
+  let now = NOW_MS;
+  const firstGameAt = now + 45 * 60_000;
+  const slate = { date: "2026-07-22", firstGameAt, games: [{ id: "1" }],
+    players: [{ id: "88", name: "Daily Skater", position: "C", team: "VAN", opponent: "EDM" },
+      { id: "99", name: "Other Skater", position: "D", team: "EDM", opponent: "VAN" }] };
+  const runtime = createTargetRuntime(runtimeOptions(database, {
+    securityFoundations: createSecurityFoundations({ env: securityEnv(), now: () => now, loggerSink() {} }),
+    dailyFeed: { getSchedule: async date => date === slate.date ? slate : null,
+      getSlate: async () => slate, getScores: async () => ({ final: true, pointsByPlayerId: { "88": 325, "99": 0 } }) },
+  }));
+  try {
+    const base = await startRuntimeApp(t, runtime);
+    const sidecar = database.name + ".hundo-daily.sqlite3";
+    const host = { id: uuid(8101), name: "Host" };
+    database.prepare(`INSERT INTO users
+      (id,email_normalized,email_display,display_name,display_name_normalized,status,created_at_ms,updated_at_ms,version)
+      VALUES (?,'host@example.test','host@example.test','Host','host','active',1,1,1)`).run(host.id);
+    const account = runtime.services.sessionService.issueForUser({ userId: host.id });
+    const snapshot = () => ["users", "sessions"].map(table => database.prepare("SELECT * FROM " + table).all());
+    const before = snapshot();
+    let cookie = "", csrf = "";
+    async function send(path, status, body, extraHeaders = {}, method = body ? "POST" : "GET") {
+      const headers = browserHeaders({ Cookie: cookie, "X-CSRF-Token": csrf, ...extraHeaders });
+      const response = await fetch(base + "/api/v1/" + path, { method, headers, body: body && JSON.stringify(body) });
+      const json = await response.json();
+      assert.equal(response.status, status, path + " " + JSON.stringify(json.error));
+      if (status === 200 && path.startsWith("daily/guest/")) {
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        if (method === "GET") assert.equal(response.headers.get("set-cookie"), null);
+      }
+      return { ...json.data, setCookie: response.headers.get("set-cookie") };
+    }
+    const session = "daily/guest/session";
+    const rooms = "daily/guest/rooms";
+    const preflight = await fetch(base + "/api/v1/" + session, { method: "OPTIONS", headers: browserHeaders({
+      "Access-Control-Request-Method": "DELETE", "Access-Control-Request-Headers": "content-type,x-csrf-token",
+    }) });
+    assert.equal(preflight.status, 204);
+    assert.match(preflight.headers.get("access-control-allow-methods"), /DELETE/);
+    assert.equal(preflight.headers.get("access-control-allow-credentials"), "true");
+    assert.equal((await send(session, 200)).user, null);
+    await send(rooms, 401);
+    await send(session, 400, { name: "  " });
+    await send(session, 400, { name: "No", id: host.id, isAdmin: true });
+    await send(session, 403, { name: "Jules" }, { Origin: "https://other.example" });
+    assert.equal(fs.existsSync(sidecar), false);
+    const start = await send(session, 200, { name: "  Jules  " });
+    assert.match(start.setCookie, /HttpOnly/);
+    assert.ok(start.setCookie.startsWith(runtime.transport.sessionCookie.name + "_daily_guest="));
+    if (runtime.transport.sessionCookie.secure) assert.match(start.setCookie, /; Secure/);
+    cookie = start.setCookie.split(";")[0];
+    csrf = start.csrfToken;
+    assert.match(start.user.id, /^daily-guest:/);
+    assert.equal(start.user.displayName, "Jules (Guest)");
+    const resume = await send(session, 200);
+    assert.deepEqual(resume.user, start.user);
+    assert.equal(resume.csrfToken, csrf);
+    await send(session, 409, { name: "Another" });
+    await send(session, 409, undefined, { Cookie: cookie + "; " + runtime.transport.sessionCookie.name + "=" + account.rawSessionToken });
+    await send("daily/profile", 401);
+    await send("daily/rooms", 401);
+    await send("leagues", 401);
+    await send("tourno/event", 401);
+    const { room } = await runtime.daily.create({ actor: host, input: { name: "Open", capacity: 2, allowSpectatorChat: true, slateDate: slate.date,
+      auctionStartsAt: new Date(firstGameAt - 30 * 60_000).toISOString() } });
+    const path = rooms + "/" + room.id;
+    assert.equal((await send(rooms, 200)).rooms[0].joined, false);
+    await send(path + "/chat", 403);
+    await send(path + "/join", 403, {}, { "X-CSRF-Token": "" });
+    await send(path + "/bids", 403, { playerId: "88", amount: 1 });
+    assert.equal((await send(path + "/join", 200, { userId: host.id })).room.members[1].id, start.user.id);
+    assert.equal((await send(path + "/join", 200, {})).room.memberCount, 2);
+    await send(path + "/close", 403, {});
+    const chat = await send(path + "/chat", 200, { text: "Hi" }, { "Idempotency-Key": "guest-chat" });
+    assert.equal(chat.messages[0].username, "Jules (Guest)");
+    const practice = await send(rooms, 200, { name: "Guest room", capacity: 2, mode: "practice" });
+    assert.equal(practice.room.commissionerId, start.user.id);
+    now = firstGameAt - 30 * 60_000;
+    await send(path + "/bids", 200, { playerId: "88", amount: 5 });
+    await runtime.daily.bid({ actor: host, roomId: room.id, input: { playerId: "99", amount: 1 } });
+    assert.equal((await send(path, 200)).room.auctions[0].ownBid, 5);
+    now = firstGameAt;
+    await runtime.daily.runMaintenance();
+    assert.equal((await send(path, 200)).room.winners[0].id, start.user.id);
+    const leaders = await send("daily/guest/leaderboard?sort=participations", 200);
+    assert.equal(leaders.totalParticipants, 1);
+    assert.deepEqual(leaders.entries.map(row => [row.userId, row.wins, row.participations]), [[host.id, 0, 1]]);
+    assert.equal(database.prepare("SELECT COUNT(*) n FROM notifications WHERE user_id=? OR related_record_id=?").get(start.user.id, practice.room.id).n, 0);
+    await send(session, 403, {}, { "X-CSRF-Token": "wrong" }, "DELETE");
+    assert.match((await send(session, 200, {}, {}, "DELETE")).setCookie, /Max-Age=0/);
+    await send(rooms, 401);
+    const next = await send(session, 200, { name: "Jules" });
+    assert.notEqual(next.user.id, start.user.id);
+    cookie = next.setCookie.split(";")[0];
+    now = next.expiresAt;
+    await send(rooms, 401);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(runtime.daily.leaderboard({ actor: host }).totalParticipants, 1);
+  } finally { runtime.close(); }
+});
+
 describe("M3-19 exact target endpoint dispatch", () => {
-  test("declares 266 unique method/path contracts across the exact router set", () => {
-    assert.equal(TARGET_ENDPOINTS.length, 266);
+  test("declares 287 unique method/path contracts across the exact router set", () => {
+    assert.equal(TARGET_ENDPOINTS.length, 287);
     assert.deepEqual(TARGET_ENDPOINTS.filter(({ routerKey }) => routerKey === "hundoTourno")
       .map(({ method, path }) => method + " " + path).sort(), [
+      "GET /api/v1/tourno/chat",
       "GET /api/v1/tourno/event",
       "GET /api/v1/tourno/reports",
       "GET /api/v1/tourno/room",
+      "GET /api/v1/tourno/watch",
+      "POST /api/v1/tourno/chat",
       "POST /api/v1/tourno/command",
       "POST /api/v1/tourno/reports",
     ]);
     assert.equal(
       new Set(TARGET_ENDPOINTS.map(({ method, path }) => `${method} ${path}`))
         .size,
-      266
+      287
     );
     assert.deepEqual(TARGET_ROUTER_KEYS, [
       "accountProfile",
@@ -3170,7 +3335,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     assert.equal(job.created_at_ms, NOW_MS);
     assert.equal(job.updated_at_ms, NOW_MS);
     assert.equal(job.version, 1);
-    assert.equal(TARGET_ENDPOINTS.length, 266);
+    assert.equal(TARGET_ENDPOINTS.length, 269);
   });
 
   for (const dailyStaging of [false, true]) test(`runs FAD readiness through the composed target runtime and opens every Candidate Card atomically (daily staging: ${dailyStaging})`, async (t) => {

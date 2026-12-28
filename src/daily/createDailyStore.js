@@ -11,6 +11,7 @@ const { DEFAULT_DAILY_PREFERENCES, validateDailyPreferences, dailyNotices } = re
 const { chatText, spectatorChatSetting, requireChatAccess, chatView } = require("./dailyChat");
 const { CAP_SAVINGS_VERSION, CLASSIC_VERSION, capBonusBasisPoints, capBonusRatePercent } = require("./dailyTeamScore");
 const history = require("./dailyHistory");
+const { dailyGuestStore, isDailyGuest } = require("./dailyGuest");
 const { createWinnerCommentCycle } = require("./dailyWinnerComments");
 
 const DAILY_DATABASE_ID = 1212433457;
@@ -243,7 +244,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
       winners: JSON.parse(row.winners || "[]"), winnerCommentCycle: row.cycle ? JSON.parse(row.cycle) : null })));
   }
   function namesFor(rooms) {
-    return usernames([...new Set(rooms.flatMap(room => room.members.map(member => member.id)))]);
+    return usernames([...new Set(rooms.flatMap(room => room.members.map(member => member.id)))].filter(id => !isDailyGuest(id)));
   }
   function eligibleCompletedRows() {
     return db.prepare(`SELECT * FROM rooms WHERE ${completedWhere} ORDER BY ${completedOrder}`).all()
@@ -445,7 +446,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
         ...(scheduledStartsAt === undefined ? {} : { scheduledStartsAt, requestedAuctionStartsAt: scheduledStartsAt }),
         members: [member], winners: [], closed: false, finished: false, void: false,
         createdAtMs: now,
-        roomCreatedRecipientIds: [...new Set(roomCreatedRecipients())].filter(id => typeof id === "string" && id && id !== actor.id),
+        roomCreatedRecipientIds: isDailyGuest(actor.id) ? [] : [...new Set(roomCreatedRecipients())].filter(id => typeof id === "string" && id && id !== actor.id),
         ...(typeof recordAggregateMetrics === "function" ? { analytics: { version: 1, started: false, completed: false, cancelled: false } } : {}),
       };
       if (info.analytics) { roomMetric(info, "created"); captureRoomAnalytics(info, now); }
@@ -489,7 +490,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
     return db.prepare("SELECT * FROM rooms WHERE closed=0 AND ended=0 AND first_game_at>?").all(now).flatMap(row => {
       const room = fromRow(row), startsAt = auctionStart(room);
       if (room.mode === "practice" || startsAt <= now || startsAt > now + 10 * MINUTE) return [];
-      return room.members.filter(member => (!userId || member.id === userId) && (!onlyUnsent ||
+      return room.members.filter(member => (!userId || member.id === userId) && (!onlyUnsent || !isDailyGuest(member.id)) && (!onlyUnsent ||
         !db.prepare("SELECT 1 FROM sent_reminders WHERE room_id=? AND user_id=? AND starts_at=?").get(room.id, member.id, startsAt)))
         .map(member => ({ id: room.id + ":" + startsAt + ":" + member.id, roomId: room.id, roomName: room.name,
           userId: member.id, auctionStartsAt: new Date(startsAt).toISOString() }));
@@ -759,6 +760,7 @@ function createDailyStore({ filename, clock = Date.now, existingOnly = false, re
   }
 
   return {
+    ...dailyGuestStore({ db, transaction, clock }),
     getLeaderboard, listHistory, getHistoryRoom, listRecentWinners, creationDefaults, settleUncontestedRooms,
     captureAnalyticsStarts, voidInsufficientParticipationRooms, getNotificationSettings, updateNotificationSettings, isPushNotificationEnabled, listDuePushNotifications, markPushNotificationSent, pushTargetDelivered, markPushTargetDelivered,
     listRooms: ({ actor } = {}) => {
