@@ -32,6 +32,42 @@ function position(value) {
   fail("An NHL live player position is invalid.");
 }
 
+function playerName(row) {
+  const parts = [row.firstName?.default, row.lastName?.default];
+  return parts.every(part => typeof part === "string" && part.trim() && part.length <= 80 && !/[\p{Cc}<>]/u.test(part))
+    ? parts.map(part => part.trim()).join(" ") : null;
+}
+function hockeyTime(value) {
+  return typeof value === "string" && /^(?:[01]\d:[0-5]\d|20:00)$/.test(value) ? value : null;
+}
+
+// Only presentation depends on names, clocks and intermediate scores. A missing
+// detail must not suppress validated player statistics or imply a scoreless game.
+function goalLog(events, roster, awayTeam, homeTeam) {
+  let awayScore = 0, homeScore = 0;
+  const log = [];
+  for (const { eventId, goal, details } of events) {
+    const team = goal.teamAbbrev?.default;
+    const scorer = roster.get(String(goal.playerId))?.name || playerName(goal);
+    const assists = goal.assists.map(row => roster.get(String(row.playerId))?.name || playerName(row));
+    if (!team || !scorer || assists.includes(null) || !hockeyTime(goal.timeInPeriod) ||
+        !Number.isSafeInteger(details.awayScore) || !Number.isSafeInteger(details.homeScore)) return null;
+    log.push({ id: eventId, team, scorer, assists: Object.freeze(assists), period: goal.periodNumber,
+      timeInPeriod: goal.timeInPeriod, awayScore: details.awayScore, homeScore: details.homeScore });
+  }
+  // Event IDs aren't chronological. The running score disambiguates equal times.
+  log.sort((a, b) => a.period - b.period || a.timeInPeriod.localeCompare(b.timeInPeriod) ||
+    (a.awayScore + a.homeScore) - (b.awayScore + b.homeScore));
+  for (const row of log) {
+    if (row.team === awayTeam) awayScore++;
+    else if (row.team === homeTeam) homeScore++;
+    else return null;
+    if (row.awayScore !== awayScore || row.homeScore !== homeScore) return null;
+    Object.freeze(row);
+  }
+  return Object.freeze(log);
+}
+
 // A pure replacement snapshot, not an event accumulator. Replaying corrected
 // provider responses must remove withdrawn goals/assists as well as add events.
 // Boxscore supplies physical counts, landing supplies official goal strength,
@@ -62,7 +98,7 @@ function normalizeNhlLiveGame({ playByPlay, boxscore, landing } = {}) {
     const id = identity(row.playerId, "roster player");
     const teamId = identity(row.teamId, "roster team");
     if (roster.has(id) || !teamIds.includes(teamId)) fail("NHL live roster identities are inconsistent.");
-    roster.set(id, { teamId, positionGroup: position(row.positionCode) });
+    roster.set(id, { teamId, positionGroup: position(row.positionCode), name: playerName(row) });
   }
   const players = new Map();
   const boxRows = new Map();
@@ -147,7 +183,8 @@ function normalizeNhlLiveGame({ playByPlay, boxscore, landing } = {}) {
     assists.forEach((id, index) => actor(id, index === 0 ? "primaryAssists" : "secondaryAssists", owner));
     seenGoals.add(eventId);
     goalCounts.set(owner, goalCounts.get(owner) + 1);
-    scoringEvents.push({ owner, scorer: details.scoringPlayerId, ownerScore: count(details[ownerSide === "homeTeam" ? "homeScore" : "awayScore"], "goal score") });
+    scoringEvents.push({ eventId, goal, details, owner, scorer: details.scoringPlayerId,
+      ownerScore: count(details[ownerSide === "homeTeam" ? "homeScore" : "awayScore"], "goal score") });
   }
   if (seenGoals.size !== goals.size) fail("NHL live goal coverage is incomplete.");
   const shootout = playByPlay.gameOutcome?.lastPeriodType === "SO" || playByPlay.periodDescriptor?.periodType === "SO";
@@ -170,7 +207,17 @@ function normalizeNhlLiveGame({ playByPlay, boxscore, landing } = {}) {
     player.scoringStats = normalizeScoringStats(stats);
     Object.freeze(player);
   }
+  const teams = sides.map(side => playByPlay[side].abbrev)
+    .map(value => typeof value === "string" && /^[A-Z]{2,3}$/.test(value) ? value : null);
+  const descriptor = playByPlay.periodDescriptor;
+  const periodType = shootout ? "SO" : descriptor?.periodType;
+  const result = Object.freeze({ awayScore: scores[0], homeScore: scores[1],
+    period: Number.isSafeInteger(descriptor?.number) && descriptor.number > 0 ? descriptor.number : null,
+    periodType: ["REG", "OT", "SO"].includes(periodType) ? periodType : null,
+    timeRemaining: hockeyTime(playByPlay.clock?.timeRemaining), inIntermission: playByPlay.clock?.inIntermission === true,
+    goals: goalLog(scoringEvents, roster, teams[0], teams[1]), shootoutWinner: teams[shootoutWinner] ?? null });
   return Object.freeze({ gameId, nhlSeasonKey, startsAtMs, state,
+    awayTeamId: teamIds[0], homeTeamId: teamIds[1], awayTeam: teams[0], homeTeam: teams[1], result,
     playerGames: Object.freeze([...players.values()].sort((a, b) => a.providerPlayerId.localeCompare(b.providerPlayerId))),
     pendingReasons: Object.freeze(state === "live" ? ["game_winning_goal_pending"] : []) });
 }

@@ -1277,6 +1277,7 @@ const TARGET_ENDPOINTS = Object.freeze([
     "/api/v1/leagues/:leagueId/trades/:tradeId/correction-required",
     "tradeRecovery",
   ],
+  ["GET", "/api/v1/leagues/:leagueId/nhl-games", "matchup"],
   [
     "GET",
     "/api/v1/leagues/:leagueId/seasons/:seasonId/matchup-weeks",
@@ -3695,6 +3696,8 @@ function createTargetRouters({
     matchup: createMatchupRouter({
       ...sharedAudit,
       matchupService: services.league.matchup,
+      leagueAuthorization: services.authorizations.league,
+      liveStatistics: services.league.liveStatistics,
       rosterScheduleService: services.league.rosterSchedule,
       matchupGameProgressService: services.league.matchupGameProgress,
     }),

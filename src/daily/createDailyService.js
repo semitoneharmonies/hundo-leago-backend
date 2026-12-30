@@ -358,10 +358,13 @@ function createDailyService({ filename, clock = Date.now, feed = createHundoDail
     room: ({ actor, roomId }) => {
       const current = required();
       const context = current.readRoomForDisplay({ roomId, actor });
-      const room = liveDisplay ? liveDisplay.project(context) : context.room;
+      // One cache read keeps the goal log and provisional standings on the same poll.
+      const snapshot = ["locked", "finished"].includes(context.room.phase) ? liveDisplay?.readSnapshot() : null;
+      const room = liveDisplay ? liveDisplay.project(context, snapshot) : context.room;
       const included = new Set((room.games || []).map(game => String(game.id)));
       const schedule = feed.readSchedule?.(room.date) ?? displaySchedules.get(room.date);
-      return { room: { ...room, games: gameDisplay.project((context.slate.games || []).filter(game => included.has(String(game.id))), schedule?.games) } };
+      const games = (context.slate.games || []).filter(game => included.has(String(game.id)));
+      return { room: { ...room, games: gameDisplay.project(games, schedule?.games, { room, slate: context.slate, snapshot }) } };
     },
     join: ({ actor, roomId }) => ({ room: required().joinRoom({ roomId, actor }) }),
     closeRoom: ({ actor, roomId }) => ({ room: required().closeRoom({ roomId, actor }) }),

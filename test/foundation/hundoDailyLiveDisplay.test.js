@@ -6,6 +6,7 @@ const { DatabaseSync } = require("node:sqlite");
 const { createDailyStore } = require("../../src/daily/createDailyStore");
 const { createDailyService } = require("../../src/daily/createDailyService");
 const { createDailyLiveDisplay } = require("../../src/daily/createDailyLiveDisplay");
+const { createDailyGameDisplay } = require("../../src/daily/createDailyGameDisplay");
 const { emptyScoringStats, calculateExpandedScore, addScoringStats } = require("../../src/domain/statistics/expandedScoringPolicy");
 
 const puck = Date.parse("2026-11-19T02:00:00Z"), minute = 60_000;
@@ -220,6 +221,39 @@ test("stale replacement snapshots stay labelled and corrections can reduce provi
   assert.deepEqual(unavailable.leaders, fixture.view().leaders);
 });
 
+const nhlResult = { awayScore: 0, homeScore: 1, period: 2, periodType: "REG", timeRemaining: "14:12",
+  inIntermission: false, shootoutWinner: null, goals: [{ id: "75", team: "DET", scorer: "Home Scorer",
+    assists: ["First Assist"], period: 1, timeInPeriod: "03:34", awayScore: 0, homeScore: 1 }] };
+const liveGame = { ...game(0), homeTeam: "DET", awayTeam: "BOS", homeTeamId: "17", awayTeamId: "6", result: nhlResult };
+
+test("room NHL results require exact slate identity and never convert stale live data into finals", () => {
+  const display = createDailyGameDisplay({ clock: () => puck + 2 * minute });
+  const saved = slate.games[0], current = { ...saved, gameState: "FUT" };
+  const context = { room: { phase: "locked", date: slate.date }, snapshot: snapshot([liveGame], "stale"),
+    slate: { ...slate, selectionVersion: "auction-close-v1", eligibleAfterMs: puck, selectedGameIds: [saved.id] } };
+  const project = (changes = {}, latest = current) => display.project([saved], [latest], { ...context, ...changes })[0];
+  assert.equal(project().gameState, "LIVE");
+  assert.deepEqual(project().result, { ...nhlResult, status: "live", updatedAtMs: liveGame.updatedAtMs });
+  assert.equal(display.project([saved], [current])[0].result, undefined, "lobby schedule stays compact");
+  for (const change of [{ gameId: "other" }, { nhlSeasonKey: "20252026" }, { homeTeam: "CAR" }, { awayTeamId: "16" },
+    { startsAtMs: puck + 1 }, { updatedAtMs: puck - 1 }, { updatedAtMs: puck + 3 * minute }]) {
+    assert.equal(project({ snapshot: snapshot([{ ...liveGame, ...change }]) }).result, undefined);
+  }
+  for (const cache of [snapshot([liveGame, liveGame]), snapshot([liveGame], "unavailable"), null]) {
+    assert.equal(project({ snapshot: cache }).result, undefined);
+  }
+  for (const change of [{ disqualifiedGameIds: [saved.id] }, { eligibleAfterMs: puck + 1 }, { selectedGameIds: [] }]) {
+    assert.equal(project({ slate: { ...context.slate, ...change } }).result, undefined);
+  }
+  assert.equal(project({}, { ...current, excluded: true }).result, undefined);
+  assert.equal(project({}, { ...current, gameState: "OFF" }).result, undefined);
+  const room = { ...context.room, phase: "finished" };
+  assert.equal(project({ room }).result, undefined);
+  const final = project({ room, snapshot: snapshot([{ ...liveGame, state: "final" }]) });
+  assert.equal(final.result.status, "final");
+  assert.equal(final.statsCollected, false);
+});
+
 test("live member and spectator reads do not fetch, write the Daily sidecar or bypass authentication", async t => {
   const directory = fs.mkdtempSync(path.join(__dirname, ".daily-live-"));
   const filename = path.join(directory, "daily.sqlite");
@@ -227,7 +261,7 @@ test("live member and spectator reads do not fetch, write the Daily sidecar or b
   const daily = createDailyService({ filename, clock: () => now,
     feed: { getSchedule: async () => slate, getSlate: async () => slate,
       getScores: async () => { scoreCalls++; return report(first, [slate.games[0].id]); } },
-    liveStatistics: { readSnapshot() { cacheReads++; return snapshot([game(0)]); } } });
+    liveStatistics: { readSnapshot() { cacheReads++; return snapshot([liveGame]); } } });
   let observer;
   t.after(() => { daily.close(); observer?.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   const { room } = await daily.create({ actor: host, input: { name: "Read only", capacity: 2, slateDate: slate.date } });
@@ -236,7 +270,7 @@ test("live member and spectator reads do not fetch, write the Daily sidecar or b
   now++;
   await daily.bid({ actor: host, roomId: room.id, input: { playerId: "1", amount: 5 } });
   await daily.bid({ actor: rival, roomId: room.id, input: { playerId: "3", amount: 1 } });
-  now = puck;
+  now = puck + minute;
   observer = new DatabaseSync(filename);
   const before = observer.prepare("SELECT * FROM rooms").all();
   const version = observer.prepare("PRAGMA data_version").get().data_version;
@@ -250,6 +284,8 @@ test("live member and spectator reads do not fetch, write the Daily sidecar or b
   assert.deepEqual(observer.prepare("SELECT * FROM rooms").all(), before);
   assert.equal(observer.prepare("PRAGMA data_version").get().data_version, version);
   const spectator = daily.room({ actor: guest, roomId: room.id }).room;
+  assert.deepEqual(spectator.games[0].result, { ...nhlResult, status: "live", updatedAtMs: liveGame.updatedAtMs });
+  assert.equal(spectator.games[1].result, undefined);
   assert.equal(spectator.joined, false);
   assert.equal(spectator.members[0].points, 2.66);
   assert.equal(spectator.members[0].availableCap, null);

@@ -1,5 +1,9 @@
 const { setImmediate: yieldEventLoop } = require('node:timers/promises');
 const { createJobRunner } = require('../../../jobs/runJob');
+const { createCivilDateTimeFormat, VANCOUVER_TIME_ZONE } = require('../../../domain/time/vancouverTime');
+const gameDay = createCivilDateTimeFormat('en-CA', {
+  timeZone: VANCOUVER_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+});
 const DAY_MS = 86_400_000;
 const DEFAULT_INTERVAL_MS = 120_000;
 
@@ -16,6 +20,31 @@ function createNhlLiveStatisticsService({ adapter, scheduleAdapter, nhlSeasonKey
   let lastAttemptAtMs = null;
   let updatedAtMs = null;
   let failed = false;
+  let today = null;
+
+  // The scheduled poll already covers the full Vancouver day, including games
+  // yet to start. Do not treat an unpolled day as a confirmed empty schedule.
+  function readToday() {
+    const now = clock.nowMs(), date = gameDay.format(now);
+    if (today?.date !== date) return { date, status: 'unavailable', updatedAtMs: null, games: [] };
+    let stale = failed || now - today.polledAtMs > Math.max(300_000, 3 * intervalMs);
+    let latest = today.fetchedAtMs;
+    const rows = today.games.map(game => {
+      const { id, awayTeam, homeTeam, startsAtMs, timeTbd } = game;
+      const row = { id, awayTeam, homeTeam, startsAtMs: timeTbd ? null : startsAtMs,
+        gameState: timeTbd ? null : { scheduled: 'FUT', live: 'LIVE', final: 'FINAL' }[game.status] };
+      const cached = games.get(id);
+      if (timeTbd || startsAtMs > now || !cached?.result || cached.nhlSeasonKey !== game.nhlSeasonKey ||
+          cached.startsAtMs !== startsAtMs || cached.awayTeam !== awayTeam || cached.homeTeam !== homeTeam ||
+          cached.awayTeamId !== game.awayTeamId || cached.homeTeamId !== game.homeTeamId ||
+          (game.status === 'final' && cached.state !== 'final')) return row;
+      if (cached.state === 'live' && now - cached.updatedAtMs > 3 * intervalMs) stale = true;
+      latest = Math.max(latest, cached.updatedAtMs);
+      return { ...row, gameState: cached.state === 'final' ? 'FINAL' : 'LIVE',
+        result: { ...cached.result, status: cached.state, updatedAtMs: cached.updatedAtMs } };
+    });
+    return { date, status: stale ? 'stale' : 'available', updatedAtMs: latest, games: rows };
+  }
 
   const job = createJobRunner({ name: 'statistics:nhl_live', logger, async execute() {
     const nowMs = clock.nowMs();
@@ -34,6 +63,15 @@ function createNhlLiveStatisticsService({ adapter, scheduleAdapter, nhlSeasonKey
     }
     const cancelled = new Set(schedule.games.filter(g => ['cancelled', 'postponed'].includes(g.status)).map(g => g.id));
     for (const id of cancelled) { games.delete(id); attemptedAt.delete(id); }
+    const date = gameDay.format(nowMs);
+    const slate = schedule.games.filter(g => g.nhlSeasonKey === nhlSeasonKey && !cancelled.has(g.id) &&
+      gameDay.format(g.startsAtMs) === date);
+    // Schedule identifiers are also link targets. Never publish an ambiguous
+    // game list or change the existing scoring job's eligibility rules.
+    const ids = new Set(slate.map(g => g.id));
+    today = ids.size === slate.length && slate.every(g => typeof g.id === 'string' && /^\d{10}$/.test(g.id))
+      ? { date, polledAtMs: nowMs, fetchedAtMs: schedule.fetchedAtMs ?? nowMs, games: slate.map(g => ({ ...g })) }
+      : null;
     const candidates = schedule.games.filter(g => g.nhlSeasonKey === nhlSeasonKey && !cancelled.has(g.id) &&
       !g.timeTbd && g.startsAtMs <= nowMs && g.startsAtMs >= nowMs - 2 * DAY_MS && games.get(g.id)?.state !== 'final')
       // Rotate even failed games: a slow game cannot starve older live games.
@@ -56,6 +94,11 @@ function createNhlLiveStatisticsService({ adapter, scheduleAdapter, nhlSeasonKey
           const snapshot = structuredClone({ ...game, updatedAtMs: clock.nowMs() });
           for (const row of snapshot.playerGames) { Object.freeze(row.scoringStats); Object.freeze(row); }
           Object.freeze(snapshot.playerGames);
+          if (snapshot.result) {
+            for (const goal of snapshot.result.goals ?? []) { Object.freeze(goal.assists); Object.freeze(goal); }
+            Object.freeze(snapshot.result.goals);
+            Object.freeze(snapshot.result);
+          }
           games.delete(game.gameId);
           games.set(game.gameId, Object.freeze(snapshot));
           while (games.size > maxGames) games.delete(games.keys().next().value);
@@ -79,7 +122,7 @@ function createNhlLiveStatisticsService({ adapter, scheduleAdapter, nhlSeasonKey
     }
     return { status: 'succeeded', liveStatus: failed ? 'partial' : 'available', fetchedGames: fetched, failedGames: failures, retainedGames: games.size };
   } });
-  return Object.freeze({ job,
+  return Object.freeze({ job, readToday,
     readSnapshot() {
       const nowMs = clock.nowMs();
       const values = [...games.values()].filter(g => g.startsAtMs >= nowMs - 7 * DAY_MS);

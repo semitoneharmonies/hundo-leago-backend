@@ -70,6 +70,39 @@ test("a captured in-progress NHL game provides all categories without a prematur
   assert.equal(JSON.stringify(input), before, "normalization must not mutate provider responses");
 });
 
+test("NHL game display keeps the clock and only chronological goal details from a captured game", () => {
+  const input = captured("2026020344");
+  input.playByPlay.plays.reverse();
+  const { awayTeam, homeTeam, awayTeamId, homeTeamId, result } = normalizeNhlLiveGame(input);
+  assert.deepEqual([awayTeam, homeTeam, awayTeamId, homeTeamId], ["BOS", "DET", "6", "17"]);
+  assert.deepEqual(result, { awayScore: 1, homeScore: 1, period: 2, periodType: "REG", timeRemaining: "15:47",
+    inIntermission: false, shootoutWinner: null, goals: [
+      { id: "352", team: "DET", scorer: "Lucas Raymond", assists: ["Andrew Copp", "Keegan Kolesar"],
+        period: 1, timeInPeriod: "16:58", awayScore: 0, homeScore: 1 },
+      { id: "450", team: "BOS", scorer: "JJ Peterka", assists: ["Mason Lohrei", "Casey Mittelstadt"],
+        period: 2, timeInPeriod: "02:49", awayScore: 1, homeScore: 1 },
+    ] });
+});
+
+test("unavailable presentation details leave validated scores and fantasy points alone", () => {
+  const input = blank();
+  addGoal(input);
+  const valid = normalizeNhlLiveGame(input);
+  assert.deepEqual(valid.result.goals[0].assists, []);
+  for (const change of [
+    source => { delete source.playByPlay.rosterSpots.find(row => row.playerId === 8482078).firstName; },
+    source => { source.playByPlay.plays[0].details.awayScore = 1; },
+    source => { source.playByPlay.plays[0].timeInPeriod = source.landing.summary.scoring[0].goals[0].timeInPeriod = "invalid"; },
+  ]) {
+    const copy = structuredClone(input);
+    change(copy);
+    const game = normalizeNhlLiveGame(copy);
+    assert.equal(game.result.goals, null);
+    assert.equal(game.result.homeScore, 1);
+    assert.deepEqual(game.playerGames, valid.playerGames);
+  }
+});
+
 test("all 468 category values for a captured game match independent official completed-game reports", () => {
   const game = require("../fixtures/nhlExpandedScoringGames.json").games.find(row => row.gameId === 2025020477);
   const official = normalizeExpandedReports({ summary: game.summary, realtime: game.realtime, scoring: game.scoringpergame,
@@ -102,6 +135,8 @@ test("replaying a corrected snapshot removes a withdrawn goal and both assist cr
   const first = normalizeNhlLiveGame(initial);
   assert.equal(player(first, 8482078).scoringStats.powerPlayGoals, 1);
   const corrected = normalizeNhlLiveGame(blank());
+  assert.equal(first.result.goals.length, 1);
+  assert.deepEqual(corrected.result.goals, []);
   for (const id of [8482078, 8477429, 8478434]) assert.ok(Object.values(player(corrected, id).scoringStats).every(value => value === 0));
   assert.equal(player(first, 8482078).scoringStats.powerPlayGoals, 1, "a later snapshot cannot mutate an earlier one");
 });
@@ -129,6 +164,9 @@ test("a completed shootout does not add skater goals, assists, shots or a game-w
   input.playByPlay.gameOutcome = { lastPeriodType: "SO" };
   for (const source of Object.values(input)) { source.gameState = "OFF"; source.homeTeam.score = 2; source.periodDescriptor = descriptor; }
   const result = normalizeNhlLiveGame(input);
+  assert.equal(result.result.shootoutWinner, "DET");
+  assert.equal(result.result.homeScore, 2);
+  assert.deepEqual(result.result.goals.map(goal => [goal.id, goal.awayScore, goal.homeScore]), [["1", 0, 1], ["2", 1, 1]]);
   assert.equal(player(result, 8482078).scoringStats.evenStrengthGoals, 1);
   assert.equal(player(result, 8482078).scoringStats.shotsOnGoal, 1);
   assert.ok(result.playerGames.every(row => row.scoringStats.gameWinningGoals === 0));

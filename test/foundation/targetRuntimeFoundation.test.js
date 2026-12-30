@@ -2006,8 +2006,11 @@ test("Daily guests join and win over HTTP without accounts, leaderboard entries,
 });
 
 describe("M3-19 exact target endpoint dispatch", () => {
-  test("declares 287 unique method/path contracts across the exact router set", () => {
-    assert.equal(TARGET_ENDPOINTS.length, 287);
+  test("declares 288 unique method/path contracts across the exact router set", () => {
+    assert.equal(TARGET_ENDPOINTS.length, 288);
+    const nhlGames = concretePath("/api/v1/leagues/:leagueId/nhl-games");
+    assert.equal(selectTargetRouterKey("GET", nhlGames), "matchup");
+    assert.equal(selectTargetRouterKey("POST", nhlGames), null);
     assert.deepEqual(TARGET_ENDPOINTS.filter(({ routerKey }) => routerKey === "hundoTourno")
       .map(({ method, path }) => method + " " + path).sort(), [
       "GET /api/v1/tourno/chat",
@@ -2022,7 +2025,7 @@ describe("M3-19 exact target endpoint dispatch", () => {
     assert.equal(
       new Set(TARGET_ENDPOINTS.map(({ method, path }) => `${method} ${path}`))
         .size,
-      287
+      288
     );
     assert.deepEqual(TARGET_ROUTER_KEYS, [
       "accountProfile",

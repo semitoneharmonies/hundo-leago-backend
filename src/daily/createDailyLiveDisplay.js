@@ -9,10 +9,14 @@ const { SLATE_SELECTION_VERSION } = require("./dailySchedule");
 // game snapshots to this room's saved slate and signed roster.
 function createDailyLiveDisplay({ liveStatistics } = {}) {
   if (!liveStatistics || typeof liveStatistics.readSnapshot !== "function") throw new TypeError("Daily live display requires a read-only live cache.");
-  function project({ room, slate }) {
+  function readSnapshot() {
+    try { return liveStatistics.readSnapshot() ?? null; }
+    catch { return { enabled: true, status: "unavailable" }; }
+  }
+  function project({ room, slate }, snapshot) {
     if (room.phase !== "locked") return room;
     try {
-      const snapshot = liveStatistics.readSnapshot();
+      if (snapshot === undefined) snapshot = readSnapshot();
       if (!snapshot?.enabled) return room;
       const status = snapshot.status === "available" ? "fresh" : snapshot.status === "stale" ? "stale" : "unavailable";
       const live = { status, updatedAtMs: snapshot.updatedAtMs ?? null, lastAttemptAtMs: snapshot.lastAttemptAtMs ?? null,
@@ -98,7 +102,7 @@ function createDailyLiveDisplay({ liveStatistics } = {}) {
         provisional: true, provisionalGameCount: 0, gameIds: [] } };
     }
   }
-  return Object.freeze({ project });
+  return Object.freeze({ project, readSnapshot });
 }
 
 module.exports = { createDailyLiveDisplay };

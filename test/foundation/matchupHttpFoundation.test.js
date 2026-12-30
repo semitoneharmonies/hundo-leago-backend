@@ -1430,12 +1430,15 @@ async function startApi(
   t,
   service,
   securityCalls = [],
-  auditCalls = []
+  auditCalls = [],
+  { leagueAuthorization, liveStatistics } = {}
 ) {
   const app = express();
   app.use(createMatchupRouter({
     requestSecurity: requestSecurity(securityCalls),
     matchupService: service,
+    leagueAuthorization,
+    liveStatistics,
     auditPrivacyDigest: {
       digest(value) {
         auditCalls.push(value);
@@ -1472,6 +1475,34 @@ function writeHeaders(extra = {}) {
 }
 
 describe("M6-12 isolated matchup HTTP contract", () => {
+  test("today's NHL games require an active league membership before reading the cache", async (t) => {
+    const calls = [];
+    const data = { date: "2026-11-18", status: "available", updatedAtMs: 123, games: [] };
+    const leagueAuthorization = { requireActiveMembership(session, leagueId) {
+      calls.push([session.user.id, leagueId]);
+      if (leagueId !== LEAGUE_ID) throw Object.assign(new Error("Not a member"), { code: "LEAGUE_NOT_FOUND" });
+    } };
+    const liveStatistics = { readToday() { calls.push("readToday"); return data; } };
+    const base = await startApi(t, serviceStub(calls), [], [], { leagueAuthorization, liveStatistics });
+    const url = id => base + "/api/v1/leagues/" + id + "/nhl-games";
+    assert.equal((await fetch(url(LEAGUE_ID))).status, 401);
+    assert.deepEqual(calls, []);
+    assert.equal((await fetch(url(AWAY_ID), { headers: authHeaders() })).status, 404);
+    assert.deepEqual(calls, [["user", AWAY_ID]]);
+    const response = await fetch(url(LEAGUE_ID), { headers: authHeaders() });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), { data, meta: { requestId: "m6-12-request" } });
+    assert.deepEqual(calls, [["user", AWAY_ID], ["user", LEAGUE_ID], "readToday"]);
+  });
+
+  test("a disabled NHL feed is unavailable, not an empty game day", async (t) => {
+    const base = await startApi(t, serviceStub([]), [], [], { leagueAuthorization: { requireActiveMembership() {} } });
+    const response = await fetch(base + "/api/v1/leagues/" + LEAGUE_ID + "/nhl-games", { headers: authHeaders() });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, "NHL_SCHEDULE_UNAVAILABLE");
+  });
+
   test("routes all nine approved contracts with authenticated scope and request envelopes", async (t) => {
     const calls = [];
     const securityCalls = [];
