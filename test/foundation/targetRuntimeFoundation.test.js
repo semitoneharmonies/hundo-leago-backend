@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { CURRENT_SCHEMA_VERSION } = require("../helpers/currentSchemaVersion");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -2402,7 +2403,7 @@ describe("M3-19 exact-schema target dependency composition", () => {
     const options = runtimeOptions(database);
     const runtime = createTargetRuntime(options);
     assert.equal(runtime.migrationState.status, "exact");
-    assert.equal(runtime.migrationState.userVersion, 100);
+    assert.equal(runtime.migrationState.userVersion, CURRENT_SCHEMA_VERSION);
     assert.equal(
       typeof runtime.services.league.auctionResolution.resolveDue,
       "function"

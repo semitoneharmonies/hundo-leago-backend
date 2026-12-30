@@ -8,6 +8,9 @@ const zlib = require("node:zlib");
 const express = require("express");
 
 const {
+  TEAM_PATTERN_DEFINITIONS,
+} = require("../../src/domain/leagues/teamPatternPolicy");
+const {
   MAXIMUM_LOGO_BYTES,
   TeamProfilePolicyError,
   inspectTeamLogo,
@@ -560,7 +563,7 @@ describe("M3-18 team-profile policy", () => {
       "team_profile_input_invalid"
     );
     expectPolicyError(
-      () => validateTeamProfileInput({ patternTemplate: "zebra" }),
+      () => validateTeamProfileInput({ patternTemplate: "snowflakes" }),
       "team_pattern_template_invalid"
     );
     expectPolicyError(
@@ -818,6 +821,49 @@ describe("M3-18 team-profile SQLite repository", () => {
 });
 
 describe("M3-18 team-profile application service", () => {
+  test("saves the expanded team patterns with their required colours", (t) => {
+    const { profileService, database } = createRepositoryRuntime(t);
+    const saved = database.prepare(
+      "SELECT pattern_template, tertiary_colour FROM teams WHERE id = ?"
+    );
+    let expectedVersion = 1;
+    const templates = Object.entries(TEAM_PATTERN_DEFINITIONS);
+    assert.equal(templates.length, 108);
+    assert.equal(TEAM_PATTERN_DEFINITIONS.tiger, 2);
+    assert.equal(TEAM_PATTERN_DEFINITIONS["rink-lines"], 3);
+    for (const id of ["vines", "climbing-ivy", "fern-fronds", "thorn-vine"]) {
+      assert.equal(TEAM_PATTERN_DEFINITIONS[id], 2);
+    }
+    for (const id of ["grapevine", "flowering-vine", "golden-laurel"]) {
+      assert.equal(TEAM_PATTERN_DEFINITIONS[id], 3);
+    }
+    for (const [patternTemplate, count] of templates) {
+      const tertiaryColour = count === 3 ? "#f97316" : null;
+      const result = profileService.update(profileCommand({
+        patternTemplate,
+        primaryColour: "#112233",
+        secondaryColour: "#aabbcc",
+        tertiaryColour,
+      }, { expectedVersion, idempotencyKey: `pattern-${patternTemplate}` }));
+      assert.equal(result.team.patternTemplate, patternTemplate);
+      assert.deepEqual(saved.get(TEAM_ID), {
+        pattern_template: patternTemplate,
+        tertiary_colour: tertiaryColour,
+      });
+      expectedVersion = result.team.version;
+    }
+    const update = database.prepare(
+      "UPDATE teams SET pattern_template = ? WHERE id = ?"
+    );
+    for (const id of [
+      "snowflakes", "puck-drop", "goal-net", "hat-trick", "crossed-sticks",
+      "championship-banners", "goal-light", "shooting-stars", "koi-pond",
+    ]) {
+      assert.equal(Object.hasOwn(TEAM_PATTERN_DEFINITIONS, id), false);
+      assert.throws(() => update.run(id, TEAM_ID), { code: "SQLITE_CONSTRAINT_CHECK" });
+    }
+  });
+
   test("allows the exact manager to atomically rename, recolour, store a logo, audit, and replay", (t) => {
     const runtime = createRepositoryRuntime(t);
     const logoBytes = png(64, 48);

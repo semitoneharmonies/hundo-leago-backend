@@ -5,6 +5,9 @@ const path = require("node:path");
 const { describe, test } = require("node:test");
 
 const {
+  TEAM_PATTERN_DEFINITIONS,
+} = require("../../src/domain/leagues/teamPatternPolicy");
+const {
   calculateStandings,
 } = require("../../src/domain/matchups/matchupStandingsPolicy");
 const {
@@ -14,6 +17,8 @@ const {
   openDatabase,
 } = require("../../src/infrastructure/database/connection");
 const {
+  applyMigrations,
+  discoverMigrations,
   migrateDatabase,
 } = require("../../src/infrastructure/database/migrate");
 const {
@@ -1132,7 +1137,7 @@ function seedFadRecoveryReplacementGeneration(
   return { ...shifted, completedAtMs, recoveryKind };
 }
 
-function createRuntime(t) {
+function createRuntime(t, throughVersion = Infinity) {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), "hundo-t145-repository-")
   );
@@ -1140,9 +1145,12 @@ function createRuntime(t) {
     databasePath: path.join(root, "standings.sqlite3"),
     environment: "test",
   });
-  migrateDatabase({
-    database: connection.database,
+  const migrations = discoverMigrations({
     migrationsDirectory: MIGRATIONS_DIRECTORY,
+  });
+  applyMigrations({
+    database: connection.database,
+    migrations: migrations.filter(({ id }) => id <= throughVersion),
     applicationBuildId: "t145-repository-foundation",
     now: () => 1,
   });
@@ -1419,6 +1427,84 @@ function commitFinalization(
 }
 
 describe("T145 SQLite standings-finalization repository", () => {
+  test("migration 101 preserves populated teams, frozen identities and finalization guards", (t) => {
+    const runtime = createRuntime(t, 100);
+    const { database } = runtime;
+    database.prepare(`
+      UPDATE teams SET pattern_template = 'argyle', tertiary_colour = '#cc3300'
+      WHERE id = ?
+    `).run(IDS.teamA);
+    commitFinalization(runtime);
+    database.prepare(`
+      UPDATE teams SET pattern_template = 'tiger', tertiary_colour = NULL
+      WHERE id = ?
+    `).run(IDS.teamA);
+
+    const preserved = () => ({
+      teams: database.prepare("SELECT rowid, * FROM teams ORDER BY id").all(),
+      identities: database.prepare(
+        "SELECT rowid, * FROM standings_snapshot_team_identities ORDER BY id"
+      ).all(),
+      finalization: database.prepare(
+        "SELECT * FROM standings_snapshot_finalizations ORDER BY id"
+      ).all(),
+      guards: database.prepare(`
+        SELECT name, sql FROM sqlite_schema
+        WHERE type IN ('index', 'trigger')
+          AND (tbl_name = 'standings_snapshot_team_identities'
+            OR sql LIKE '%standings_snapshot_team_identities%')
+        ORDER BY name
+      `).all(),
+    });
+    const before = preserved();
+    assert.equal(before.identities.length, 2);
+    assert.equal(before.finalization.length, 1);
+    assert.equal(database.pragma("user_version", { simple: true }), 100);
+    migrateDatabase({
+      database,
+      migrationsDirectory: MIGRATIONS_DIRECTORY,
+      applicationBuildId: "team-pattern-upgrade",
+      now: () => 2,
+    });
+    assert.deepEqual(preserved(), before);
+    assert.deepEqual(database.pragma("foreign_key_check"), []);
+    assert.equal(database.pragma("integrity_check", { simple: true }), "ok");
+    assert.throws(
+      () => database.exec("UPDATE standings_snapshot_team_identities SET pattern_template = 'zebra'"),
+      /team identities are immutable/
+    );
+    assert.throws(
+      () => database.exec("DELETE FROM standings_snapshot_team_identities"),
+      /team identities cannot be deleted/
+    );
+  });
+
+  test("final standings preserve every team pattern and its colour count", (t) => {
+    const runtime = createRuntime(t);
+    const { database } = runtime;
+    const update = database.prepare(
+      "UPDATE teams SET pattern_template = ?, tertiary_colour = ? WHERE id = ?"
+    );
+    const frozen = database.prepare(`
+      SELECT pattern_template, tertiary_colour FROM standings_snapshot_team_identities
+      WHERE team_id = ?
+    `);
+    for (const [template, count] of Object.entries(TEAM_PATTERN_DEFINITIONS)) {
+      const tertiary = count === 3 ? "#cc3300" : null;
+      database.exec("SAVEPOINT one_pattern");
+      try {
+        update.run(template, tertiary, IDS.teamA);
+        commitFinalization(runtime);
+        assert.deepEqual(frozen.get(IDS.teamA), {
+          pattern_template: template,
+          tertiary_colour: tertiary,
+        });
+      } finally {
+        database.exec("ROLLBACK TO one_pattern; RELEASE one_pattern");
+      }
+    }
+  });
+
   test("reads complete same-league finalization source and conflict evidence without writes", (t) => {
     const runtime = createRuntime(t);
     const before = runtime.database

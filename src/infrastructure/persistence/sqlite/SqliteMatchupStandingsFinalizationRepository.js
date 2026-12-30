@@ -3,6 +3,9 @@ const {
   createSocketEventMetadata,
 } = require("../../../domain/leagues/socketInvalidation");
 const {
+  teamPatternColourCount,
+} = require("../../../domain/leagues/teamPatternPolicy");
+const {
   REPOSITORY_ERROR_CODES,
   mapRepositoryError,
   repositoryError,
@@ -43,56 +46,6 @@ const IDEMPOTENCY_COLUMNS = Object.freeze([
 const ACTOR_AUTHORITIES = new Set([
   "commissioner",
   "platform_administrator_as_commissioner",
-]);
-const PATTERN_TEMPLATES = new Set([
-  "even-two",
-  "even-three",
-  "wide-centre-stripe",
-  "thin-centre-stripe",
-  "triple-pinstripe",
-  "double-accent-bands",
-  "angular-peak",
-  "mirrored-centre-band",
-  "offset-outlined-stack",
-  "layered-six-band",
-  "alternating-ladder",
-  "double-hairline",
-  "double-light-top-accent",
-  "layered-monochrome",
-  "split-colour-block",
-  "two-tone-stack",
-  "outlined-block",
-  "layered-contrast",
-  "mirrored-seven-band",
-  "accent-line-band",
-  "outlined-centre",
-  "two-stage-contrast",
-  "layered-double-light",
-  "tiger",
-  "leopard",
-  "cowhide",
-  "camouflage",
-  "snake-scales",
-  "honeycomb",
-  "checkerboard",
-  "argyle",
-  "chevrons",
-  "ocean-waves",
-  "two-colour-gradient",
-  "three-colour-gradient",
-]);
-const TWO_COLOUR_PATTERNS = new Set([
-  "even-two",
-  "wide-centre-stripe",
-  "thin-centre-stripe",
-  "triple-pinstripe",
-  "double-accent-bands",
-  "angular-peak",
-  "tiger",
-  "cowhide",
-  "honeycomb",
-  "checkerboard",
-  "two-colour-gradient",
 ]);
 const MEDIA_TYPES = new Set([
   "image/png",
@@ -384,7 +337,8 @@ function normalizeTeamIdentity(value) {
     "An exact final standings team identity is required."
   );
   const patternTemplate = value.patternTemplate;
-  if (!PATTERN_TEMPLATES.has(patternTemplate)) {
+  const colourCount = teamPatternColourCount(patternTemplate);
+  if (colourCount === null) {
     invalid(
       "A supported standings team pattern template is required."
     );
@@ -393,10 +347,7 @@ function normalizeTeamIdentity(value) {
     value.tertiaryColour === null
       ? null
       : colour(value.tertiaryColour, "tertiary");
-  if (
-    TWO_COLOUR_PATTERNS.has(patternTemplate) !==
-    (tertiaryColour === null)
-  ) {
+  if (colourCount !== (tertiaryColour === null ? 2 : 3)) {
     invalid(
       "The standings team pattern and tertiary colour are inconsistent."
     );

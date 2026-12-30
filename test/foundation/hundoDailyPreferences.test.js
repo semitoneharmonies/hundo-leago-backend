@@ -274,8 +274,12 @@ test("Daily stripes are opt-in, validate existing templates, persist independent
   assert.equal(observer.prepare("SELECT 1 FROM sqlite_schema WHERE name='daily_profiles'").get(), undefined);
   assert.equal(observer.prepare("PRAGMA data_version").get().data_version, version);
   for (const [patternTemplate, count] of Object.entries(TEAM_PATTERN_DEFINITIONS)) {
-    store.updateProfile({ actor: host, input: { appearance: { ...appearance, patternTemplate,
-      tertiaryColour: count === 3 ? "#876abc" : null } } });
+    const selected = { ...appearance, patternTemplate, tertiaryColour: count === 3 ? "#876abc" : null };
+    store.updateProfile({ actor: host, input: { appearance: selected } });
+    assert.deepEqual(store.getProfile({ actor: host }), { appearance: selected });
+    assert.throws(() => store.updateProfile({ actor: host, input: { appearance: {
+      ...selected, tertiaryColour: count === 3 ? null : "#876abc",
+    } } }), { code: "DAILY_PROFILE_INVALID" });
   }
   store.updateProfile({ actor: host, input: { appearance } });
   assert.deepEqual(store.getProfile({ actor: guest }), { appearance: null });
@@ -297,6 +301,7 @@ test("profile authentication and malformed colours fail before a new Daily sidec
   assert.deepEqual(daily.profile({ actor: host }), { profile: { appearance: null } });
   for (const invalid of [{}, { appearance, userId: guest.id }, { appearance: {} }, { appearance: { ...appearance, logo: null } },
     { appearance: { ...appearance, patternTemplate: "unknown" } }, { appearance: { ...appearance, primaryColour: "red" } },
+    { appearance: { ...appearance, patternTemplate: "snowflakes", tertiaryColour: "#876abc" } },
     { appearance: { ...appearance, patternTemplate: "even-three" } }, { appearance: { ...appearance, tertiaryColour: "#123456" } }]) {
     assert.throws(() => daily.updateProfile({ actor: host, input: invalid }), { code: "DAILY_PROFILE_INVALID" });
   }
